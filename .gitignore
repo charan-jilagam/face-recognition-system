@@ -14,7 +14,6 @@ __pycache__/
 
 # Manually-placed ONNX model weights (not auto-downloaded; see README.md
 # "First model initialization" for how to obtain det_10g.onnx / w600k_r50.onnx)
-models/**/*.onnx
 
 # Local database and enrollment images (contain personal/biometric data --
 # never commit these to version control)
