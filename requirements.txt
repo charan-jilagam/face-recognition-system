@@ -1,0 +1,23 @@
+# Core face recognition stack -- CPU only via ONNX Runtime directly.
+# No `insightface` package, no `Cython`, no C/C++ compiler needed: every
+# package below ships a prebuilt wheel for Windows/Linux/macOS.
+#
+# Do NOT install onnxruntime-gpu here (see README.md "How to later migrate
+# to GPU" if you want GPU inference later).
+numpy<2
+onnxruntime==1.18.1
+
+# Image / video I/O, drawing, and the SCRFD/ArcFace preprocessing (blobFromImage).
+opencv-python==4.10.0.84
+
+# Web + mobile API backend.
+fastapi>=0.115,<1
+uvicorn[standard]>=0.30,<1
+python-multipart>=0.0.9,<1   # required by FastAPI for multipart/form file uploads
+
+# Web UI (Register / Recognize / Manage pages) -- Streamlit remains for the
+# original admin-console flow; the api/ + web/ pair is the new REST API +
+# browser client used by mobile apps and any custom web frontend.
+
+# Testing.
+pytest>=7.4,<9
