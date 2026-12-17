@@ -1,0 +1,2148 @@
+diff --git a/.env.example b/.env.example
+index 58e4eea..f806f50 100644
+--- a/.env.example
++++ b/.env.example
+@@ -4,9 +4,13 @@
+ BREVO_API_KEY=
+ # A sender address that is verified in your Brevo account
+ EMAIL_FROM=
+-EMAIL_FROM_NAME=SmartAttend
++EMAIL_FROM_NAME=CampusPresence
+ # Public address of this app, used for links inside emails
+ APP_URL=http://localhost:8000
+ 
+ # Optional. A random one is generated in data/.jwt_secret when empty.
+ FRS_JWT_SECRET=
++
++# Google Maps (Maps JavaScript API). Restrict the key to your site's address in
++# Google Cloud; browsers can always read a maps key. Empty = OpenStreetMap.
++GOOGLE_MAPS_API_KEY=
+diff --git a/README.md b/README.md
+index 05c35bc..024b089 100644
+--- a/README.md
++++ b/README.md
+@@ -558,7 +558,7 @@ image quality checks, and the enrollment pipeline -- all using stub
+ detectors/embedders and synthetic embeddings, so it runs quickly without
+ downloading or loading the real ONNX models.
+ 
+-## SmartAttend: College Attendance Web Application
++## CampusPresence: College Attendance Web Application
+ 
+ FastAPI + SQLite backend (this repository) with a React + Vite + TypeScript
+ client in `frontend/`. Face detection and recognition use the existing
+@@ -605,6 +605,25 @@ Emails are sent for check-in, check-out, manual attendance, new leave requests
+ the background, so a mail failure never blocks attendance. Delivery status is
+ listed under Settings. Without a key, messages are recorded as skipped.
+ 
++### Outside campus and retake
++
++With **Settings > Accept attendance from outside campus** on (the default), a
++check-in or check-out made off campus, or with GPS too weak to confirm the
++position, is recorded and flagged. The face must still match and location must
++be turned on. The member can retake a flagged step the same day; a retake uses
++the new time, so a late retake can turn Present into Late. Records verified on
++campus cannot be retaken. An administrator's correction clears the flag.
++
++Administrators see every flagged record under **Outside campus**. Faculty see
++flagged students of their own department. Turn the setting off to reject
++off-campus attendance instead.
++
++### Google Maps
++
++Set `GOOGLE_MAPS_API_KEY` in `.env` (enable the *Maps JavaScript API*) and
++restart. Browsers can read a maps key, so restrict it in Google Cloud to your
++site's address. Without a key, or if Google rejects it, OpenStreetMap is used.
++
+ ### Daily use
+ 
+ - **Check out:** the same camera and location check as check-in. The record
+@@ -660,7 +679,7 @@ key was configured. They now need a signed-in administrator or a valid
+ 
+ The server, never the browser, decides: active account, not already marked,
+ within opening hours, image not submitted before, GPS accuracy within the
+-limit, inside the geofence (Haversine), and exactly one face matching *the
++limit, inside the geofence (Haversine; see Outside campus below), and exactly one face matching *the
+ signed-in person's own* templates. One record per person per day is enforced by
+ a database constraint. Failed attempts are logged separately and never count as
+ attendance. Manual corrections require a reason and are audit-logged with the
+@@ -689,7 +708,7 @@ grievance contact and breach handling.
+ - No SMS. Email needs a Brevo account; without it, administrators pass one-time
+   reset links to users.
+ - A location trail has gaps whenever the app is closed.
+-- Map tiles come from OpenStreetMap; follow its tile usage policy.
++- Without a Google key, map tiles come from OpenStreetMap; follow its usage policy.
+ 
+ ### Tests
+ 
+diff --git a/api/college_schemas.py b/api/college_schemas.py
+index 5a13d52..33dcba8 100644
+--- a/api/college_schemas.py
++++ b/api/college_schemas.py
+@@ -91,6 +91,7 @@ class SettingsIn(Strict):
+     closes_at: str = Clock
+     weekly_off: list[int] = Field(max_length=6)
+     max_gps_accuracy_m: float = Field(ge=10, le=500)
++    allow_outside_campus: bool = True
+     similarity_threshold: Optional[float] = Field(None, ge=0.35, le=0.8)
+     face_retention_days: int = Field(ge=0, le=3650)
+     attempt_retention_days: int = Field(ge=30, le=3650)
+diff --git a/api/routers/admin.py b/api/routers/admin.py
+index 4db363e..83e0d49 100644
+--- a/api/routers/admin.py
++++ b/api/routers/admin.py
+@@ -2,6 +2,8 @@
+ 
+ from __future__ import annotations
+ 
++import os
++
+ import secrets
+ from datetime import date, timedelta
+ from typing import Optional
+@@ -181,6 +183,7 @@ def _settings(db: Session) -> dict:
+     return {
+         "opens_at": row.opens_at, "late_after": row.late_after, "closes_at": row.closes_at,
+         "weekly_off": sorted(attendance.weekly_off(row)), "max_gps_accuracy_m": row.max_gps_accuracy_m,
++        "allow_outside_campus": row.allow_outside_campus,
+         "similarity_threshold": row.similarity_threshold, "face_retention_days": row.face_retention_days,
+         "attempt_retention_days": row.attempt_retention_days,
+         "track_employee_location": row.track_employee_location,
+@@ -232,6 +235,12 @@ def _location(db: Session) -> dict:
+             "updated_at": iso_local(row.updated_at)}
+ 
+ 
++@router.get("/config")
++def client_config(_: User = Depends(current_user)) -> dict:
++    """Settings the browser needs. A maps key is public by nature; restrict it in Google Cloud."""
++    return {"google_maps_api_key": os.getenv("GOOGLE_MAPS_API_KEY", "").strip()}
++
++
+ @router.get("/location")
+ def read_location(_: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+     return _location(db)
+@@ -343,7 +352,7 @@ def email_test(request: Request, actor: User = Depends(require_admin)) -> dict:
+     request.app.state.limiter.check(f"email-test:{actor.id}", 3, 300)
+     if not mailer.configured():
+         raise AppError(409, "EMAIL_NOT_CONFIGURED", "Add BREVO_API_KEY and EMAIL_FROM to .env and restart.")
+-    request.app.state.mailer.send(actor.email, actor.person.name, "SmartAttend test email",
+-                                  mailer.render("Email is working", ["This is a test from your SmartAttend server."]),
++    request.app.state.mailer.send(actor.email, actor.person.name, "CampusPresence test email",
++                                  mailer.render("Email is working", ["This is a test from your CampusPresence server."]),
+                                   "test")
+     return {"message": f"Test email queued for {actor.email}."}
+diff --git a/api/routers/attendance.py b/api/routers/attendance.py
+index e44a22d..53a575a 100644
+--- a/api/routers/attendance.py
++++ b/api/routers/attendance.py
+@@ -6,7 +6,7 @@ from datetime import date
+ from typing import Literal, Optional
+ 
+ from fastapi import APIRouter, Depends, File, Form, Query, Request, Response, UploadFile
+-from sqlalchemy import select
++from sqlalchemy import or_, select
+ from sqlalchemy.orm import Session
+ 
+ from api.college_schemas import ConsentIn, CorrectionIn, ManualIn, PingIn, Status
+@@ -16,16 +16,17 @@ from api.security import client_ip, current_user, get_db, get_faces, require_adm
+ from app.college import attendance, notify, reports
+ from app.college.core import AppError, audit, now_local
+ from app.college.face import FaceService
+-from app.college.models import ADMIN, FACULTY, MEMBER_ROLES, STAFF, Attendance, LocationPing, User
++from app.college.models import ADMIN, FACULTY, MEMBER_ROLES, STAFF, STUDENT, Attendance, LocationPing, User
+ from app.college.people import get_member
+ 
+ router = APIRouter(prefix="/api/attendance", tags=["attendance"])
+ require_member = require_roles(*MEMBER_ROLES)
+ require_employee = require_roles(FACULTY, STAFF)
++require_reviewer = require_roles(ADMIN, FACULTY)
+ 
+ DAY_COLUMNS = ["date", "code", "name", "role", "department", "status", "check_in_at", "check_out_at",
+                "worked_minutes", "method",
+-               "distance_m", "gps_accuracy_m", "similarity"]
++               "distance_m", "gps_accuracy_m", "similarity", "outside_campus"]
+ SUMMARY_COLUMNS = ["code", "name", "role", "department", "working_days", "present_days", "absent_days",
+                    "late_days", "leave_days", "percentage"]
+ DEPARTMENT_COLUMNS = ["department", "members", "working_days", "present_days", "absent_days", "late_days",
+@@ -107,6 +108,37 @@ def live(_: User = Depends(require_admin), db: Session = Depends(get_db)) -> lis
+     return result
+ 
+ 
++@router.get("/outside")
++def outside(start: Optional[date] = Query(None, alias="from"), end: Optional[date] = Query(None, alias="to"),
++            viewer: User = Depends(require_reviewer), db: Session = Depends(get_db)) -> list[dict]:
++    """Attendance taken off campus. Faculty see students of their own department only."""
++    start = start or now_local().date()
++    end = end or start
++    if viewer.role == ADMIN:
++        users = reports.members(db)
++    elif viewer.profile is None or viewer.profile.department_id is None:
++        users = []
++    else:
++        users = reports.members(db, STUDENT, viewer.profile.department_id)
++    by_id = {u.id: u for u in users}
++    departments = reports.department_names(db)
++    rows = db.scalars(select(Attendance).where(
++        Attendance.attendance_date.between(start, end), Attendance.user_id.in_(by_id),
++        or_(Attendance.outside_campus.is_(True), Attendance.check_out_outside.is_(True)))
++        .order_by(Attendance.attendance_date.desc(), Attendance.check_in_at.desc()))
++    result = []
++    for record in rows:
++        row = {**reports.who(by_id[record.user_id], departments), **attendance.serialize_record(record)}
++        if viewer.role == ADMIN:  # exact coordinates stay with the administrator
++            row["position"] = ([record.latitude, record.longitude] if record.outside_campus
++                               else [record.check_out_latitude, record.check_out_longitude])
++        else:
++            for key in ("latitude", "longitude", "similarity"):
++                row.pop(key, None)
++        result.append(row)
++    return result
++
++
+ @router.get("/today")
+ def today(user: User = Depends(require_member), db: Session = Depends(get_db)) -> dict:
+     day = now_local().date()
+diff --git a/app/college/attendance.py b/app/college/attendance.py
+index e5dc82c..5e2e422 100644
+--- a/app/college/attendance.py
++++ b/app/college/attendance.py
+@@ -68,7 +68,7 @@ def check_location(db: Session, latitude: Optional[float], longitude: Optional[f
+     """Server-side geofence decision for a reported position."""
+     place, rules = get_location(db), get_settings(db)
+     result: dict[str, Any] = {"required": place.is_enabled, "distance_m": None, "radius_m": place.radius_m,
+-                              "ok": True, "code": "OK", "message": "Location verified."}
++                              "ok": True, "allowed": True, "code": "OK", "message": "Location verified."}
+     has_position = latitude is not None and longitude is not None
+     if has_position and place.latitude is not None:
+         result["distance_m"] = round(haversine_m(latitude, longitude, place.latitude, place.longitude), 1)
+@@ -76,7 +76,9 @@ def check_location(db: Session, latitude: Optional[float], longitude: Optional[f
+         return result
+ 
+     def fail(code: str, message: str) -> dict[str, Any]:
+-        result.update(ok=False, code=code, message=message)
++        # A position we have but cannot confirm as on campus may still be accepted, flagged.
++        flaggable = code in ("OUTSIDE_GEOFENCE", "GPS_ACCURACY") and rules.allow_outside_campus
++        result.update(ok=False, allowed=flaggable and has_position, code=code, message=message)
+         return result
+ 
+     if place.latitude is None or place.longitude is None:
+@@ -162,7 +164,7 @@ def _verify_evidence(
+ 
+     location = check_location(db, latitude, longitude, accuracy)
+     attempt.distance_m = location["distance_m"]
+-    if not location["ok"]:
++    if not location["allowed"]:
+         reject(403, location["code"], location["message"])
+ 
+     similarity, code, message = faces.verify(db, user, decode_image(image_bytes), threshold_for(rules))
+@@ -196,7 +198,8 @@ def mark_attendance(
+     """
+ 
+     def precondition(now: datetime, rules: AttendanceSettings):
+-        if today_record(db, user):
++        existing = today_record(db, user)
++        if existing and not can_retake_check_in(existing):
+             return 409, "ALREADY_MARKED", "Attendance is already marked for today."
+         if not _clock(rules.opens_at) <= now.time() <= _clock(rules.closes_at):
+             return 403, "OUTSIDE_HOURS", f"Attendance is open from {rules.opens_at} to {rules.closes_at}."
+@@ -205,14 +208,24 @@ def mark_attendance(
+     attempt, location = _verify_evidence(db, faces, user, image_bytes, latitude, longitude, accuracy, ip,
+                                          precondition)
+     now, rules = attempt.attempted_at, get_settings(db)
+-    record = Attendance(
+-        user_id=user.id, attendance_date=now.date(), check_in_at=now, latitude=latitude, longitude=longitude,
+-        gps_accuracy_m=accuracy, distance_m=location["distance_m"], similarity=attempt.similarity,
+-        face_verified=True, location_verified=location["required"],
+-        status=LATE if now.time() > _clock(rules.late_after).replace(second=59) else PRESENT,
+-        method="FACE_GPS" if location["required"] else "FACE", created_at=now,
+-    )
+-    db.add_all([record, attempt])
++    outside = not location["ok"]
++    record = today_record(db, user)
++    if record is None:
++        record = Attendance(user_id=user.id, attendance_date=now.date(), created_at=now, retake_count=0)
++        db.add(record)
++    elif can_retake_check_in(record):
++        record.retake_count += 1
++    else:  # a concurrent request recorded the day while this one was being verified
++        db.rollback()
++        raise AppError(409, "ALREADY_MARKED", "Attendance is already marked for today.")
++    record.check_in_at, record.latitude, record.longitude = now, latitude, longitude
++    record.gps_accuracy_m, record.distance_m = accuracy, location["distance_m"]
++    record.similarity, record.face_verified = attempt.similarity, True
++    record.location_verified = location["required"] and not outside
++    record.outside_campus = outside
++    record.status = LATE if now.time() > _clock(rules.late_after).replace(second=59) else PRESENT
++    record.method = "FACE_GPS" if location["required"] else "FACE"
++    db.add(attempt)
+     try:
+         db.commit()
+     except IntegrityError:  # a concurrent request won the unique (user, day) slot
+@@ -221,6 +234,17 @@ def mark_attendance(
+     return record
+ 
+ 
++def can_retake_check_in(record: Attendance) -> bool:
++    """Only a same-day check-in flagged as off campus, not yet checked out."""
++    return bool(record.outside_campus and record.check_out_at is None
++                and record.attendance_date == now_local().date())
++
++
++def can_retake_check_out(record: Attendance) -> bool:
++    return bool(record.check_out_outside and record.check_out_at
++                and record.attendance_date == now_local().date())
++
++
+ def check_out(
+     db: Session,
+     faces: FaceService,
+@@ -237,18 +261,21 @@ def check_out(
+         record = today_record(db, user)
+         if record is None or record.check_in_at is None:
+             return 409, "NOT_CHECKED_IN", "Check in before checking out."
+-        if record.check_out_at:
++        if record.check_out_at and not can_retake_check_out(record):
+             return 409, "ALREADY_CHECKED_OUT", "You have already checked out today."
+         return None
+ 
+     attempt, location = _verify_evidence(db, faces, user, image_bytes, latitude, longitude, accuracy, ip,
+                                          precondition)
+     record = today_record(db, user)
++    retake = record.check_out_at is not None
+     # Conditional update: of two concurrent requests only one can close the day.
++    unchanged = Attendance.check_out_outside.is_(True) if retake else Attendance.check_out_at.is_(None)
+     done = db.execute(
+-        update(Attendance).where(Attendance.id == record.id, Attendance.check_out_at.is_(None))
++        update(Attendance).where(Attendance.id == record.id, unchanged)
+         .values(check_out_at=attempt.attempted_at, check_out_latitude=latitude, check_out_longitude=longitude,
+-                check_out_distance_m=location["distance_m"])
++                check_out_distance_m=location["distance_m"], check_out_outside=not location["ok"],
++                retake_count=Attendance.retake_count + int(retake))
+     ).rowcount
+     if not done:
+         db.rollback()
+@@ -306,6 +333,9 @@ def serialize_record(record: Attendance) -> dict[str, Any]:
+         "check_in_at": iso_local(record.check_in_at), "status": record.status, "method": record.method,
+         "check_out_at": iso_local(record.check_out_at), "worked_minutes": worked_minutes(record),
+         "latitude": record.latitude, "longitude": record.longitude, "gps_accuracy_m": record.gps_accuracy_m,
++        "outside_campus": record.outside_campus, "check_out_outside": record.check_out_outside,
++        "retake_count": record.retake_count, "can_retake_check_in": can_retake_check_in(record),
++        "can_retake_check_out": can_retake_check_out(record),
+         "distance_m": record.distance_m, "similarity": record.similarity,
+         "check_out_distance_m": record.check_out_distance_m,
+         "face_verified": record.face_verified, "location_verified": record.location_verified,
+@@ -447,6 +477,7 @@ def apply_correction(db: Session, actor: User, user: User, day: date, status: st
+     except IntegrityError:
+         db.rollback()
+         raise AppError(409, "ALREADY_MARKED", "A record for that day was just created. Reload and retry.") from None
++    record.outside_campus = record.check_out_outside = False
+     audit(db, actor, "attendance.correct", "attendance", record.id, old=old,
+           new={"status": status, "method": "MANUAL", "date": day.isoformat(), "user_id": user.id,
+                "check_in_at": iso_local(record.check_in_at), "check_out_at": iso_local(record.check_out_at)},
+diff --git a/app/college/mailer.py b/app/college/mailer.py
+index 77840f7..aba2916 100644
+--- a/app/college/mailer.py
++++ b/app/college/mailer.py
+@@ -32,18 +32,18 @@ def render(title: str, lines: Sequence[str], facts: Iterable[tuple[str, str]] =
+     body = "".join(f'<p style="margin:0 0 12px;line-height:1.6">{esc(line)}</p>' for line in lines)
+     if highlight:
+         body += (f'<p style="margin:18px 0;font-size:34px;font-weight:700;letter-spacing:6px;'
+-                 f'color:#5b3df5">{esc(highlight)}</p>')
++                 f'color:#2456e6">{esc(highlight)}</p>')
+     rows = "".join(f'<tr><td style="padding:8px 0;color:#64748b">{esc(k)}</td>'
+                    f'<td style="padding:8px 0;text-align:right;font-weight:600">{esc(v)}</td></tr>' for k, v in facts)
+     if rows:
+         body += f'<table style="width:100%;border-collapse:collapse;border-top:1px solid #e2e8f0">{rows}</table>'
+     link = os.environ.get("APP_URL", "")
+     if link.startswith(("http://", "https://")):
+-        body += (f'<p style="margin-top:20px"><a href="{esc(link)}" style="background:#5b3df5;color:#fff;'
+-                 'padding:11px 18px;border-radius:10px;text-decoration:none">Open SmartAttend</a></p>')
++        body += (f'<p style="margin-top:20px"><a href="{esc(link)}" style="background:#2456e6;color:#fff;'
++                 'padding:11px 18px;border-radius:10px;text-decoration:none">Open CampusPresence</a></p>')
+     return ('<div style="background:#f1f0fb;padding:24px;font-family:Arial,sans-serif;color:#1e1b4b">'
+             '<div style="max-width:520px;margin:auto;background:#fff;border-radius:16px;padding:28px">'
+-            '<p style="margin:0 0 4px;color:#5b3df5;font-weight:700">SmartAttend</p>'
++            '<p style="margin:0 0 4px;color:#2456e6;font-weight:700">CampusPresence</p>'
+             f'<h1 style="font-size:22px;margin:0 0 16px">{esc(title)}</h1>{body}</div></div>')
+ 
+ 
+@@ -67,7 +67,7 @@ class Mailer:
+                     BREVO_URL, timeout=15,
+                     headers={"api-key": os.environ["BREVO_API_KEY"], "accept": "application/json"},
+                     json={"sender": {"email": os.environ["EMAIL_FROM"],
+-                                     "name": os.environ.get("EMAIL_FROM_NAME", "SmartAttend")},
++                                     "name": os.environ.get("EMAIL_FROM_NAME", "CampusPresence")},
+                           "to": [{"email": to, "name": name}], "subject": subject, "htmlContent": content},
+                 )
+                 ok = response.status_code < 300
+diff --git a/app/college/models.py b/app/college/models.py
+index ff15532..4fe8c0c 100644
+--- a/app/college/models.py
++++ b/app/college/models.py
+@@ -155,6 +155,9 @@ class Attendance(Base):
+     similarity: Mapped[Optional[float]] = mapped_column(Float)
+     face_verified: Mapped[bool] = mapped_column(Boolean, default=False)
+     location_verified: Mapped[bool] = mapped_column(Boolean, default=False)
++    outside_campus: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", index=True)
++    check_out_outside: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
++    retake_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+     status: Mapped[str] = mapped_column(String(10), index=True)
+     method: Mapped[str] = mapped_column(String(20))
+     created_at: Mapped[datetime] = mapped_column(DateTime)
+@@ -203,6 +206,7 @@ class AttendanceSettings(Base):
+     face_retention_days: Mapped[int] = mapped_column(Integer, default=30)
+     attempt_retention_days: Mapped[int] = mapped_column(Integer, default=180)
+     track_employee_location: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")
++    allow_outside_campus: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")
+ 
+ 
+ class AuditLog(Base):
+diff --git a/app/college/notify.py b/app/college/notify.py
+index 8540137..6a0df0f 100644
+--- a/app/college/notify.py
++++ b/app/college/notify.py
+@@ -32,6 +32,8 @@ def attendance_email(mailer: Mailer, user: User, record: Attendance, event: str)
+     if record.check_out_at:
+         facts += [("Logout", _time(record.check_out_at)),
+                   ("Total time", duration(record.check_in_at, record.check_out_at))]
++    if record.outside_campus or record.check_out_outside:
++        facts.append(("Location", "Recorded from outside campus. You can retake it today in the app."))
+     content = render(title, [f"Hello {user.person.name},", f"Your attendance for {day} has been recorded."], facts)
+     mailer.send(user.email, user.person.name, f"{title}: {day}", content, f"attendance.{event}")
+ 
+@@ -40,7 +42,7 @@ def otp_email(mailer: Mailer, user: User, code: str) -> None:
+     content = render("Your password reset code",
+                      [f"Hello {user.person.name},", "Enter this code to set a new password. It expires in 10 minutes.",
+                       "If you did not ask for it, you can ignore this email."], highlight=code)
+-    mailer.send(user.email, user.person.name, "Your SmartAttend code", content, "otp")
++    mailer.send(user.email, user.person.name, "Your CampusPresence code", content, "otp")
+ 
+ 
+ def _leave_facts(leave: LeaveRequest) -> list[tuple[str, str]]:
+diff --git a/conftest.py b/conftest.py
+index 6e3d804..f03a400 100644
+--- a/conftest.py
++++ b/conftest.py
+@@ -50,6 +50,7 @@ def app_client(tmp_path, monkeypatch, clock):
+     # Tests must never send real email, whatever a developer's .env contains.
+     monkeypatch.setenv("BREVO_API_KEY", "")
+     monkeypatch.setenv("EMAIL_FROM", "")
++    monkeypatch.setenv("GOOGLE_MAPS_API_KEY", "")
+     monkeypatch.setattr(api.main, "FaceDetector", StubDetector)
+     monkeypatch.setattr(api.main, "FaceEmbedder", StubEmbedder)
+     with TestClient(api.main.app) as client:
+diff --git a/frontend/src/App.tsx b/frontend/src/App.tsx
+index 8b9c010..32eeb1c 100644
+--- a/frontend/src/App.tsx
++++ b/frontend/src/App.tsx
+@@ -1,6 +1,6 @@
+ import { lazy, Suspense } from "react";
+ import { Navigate, Outlet, Route, Routes, useLocation } from "react-router-dom";
+-import { AdminLayout, EmployeeLayout, StudentLayout } from "./components/layout/Layouts";
++import { AdminLayout, EmployeeLayout, FacultyLayout, StudentLayout } from "./components/layout/Layouts";
+ import { PageSkeleton } from "./components/ui";
+ import { homeFor, useAuth } from "./lib/auth";
+ import type { Role } from "./lib/types";
+@@ -24,6 +24,7 @@ const Profile = lazy(() => import("./pages/portal/Profile"));
+ const LeavePage = lazy(() => import("./pages/portal/Leave"));
+ const LeaveRequests = lazy(() => import("./pages/admin/Leaves"));
+ const LiveLocation = lazy(() => import("./pages/admin/Live"));
++const OutsideCampus = lazy(() => import("./pages/Outside"));
+ const Landing = lazy(() => import("./pages/Landing"));
+ 
+ /** UX only: every endpoint enforces the same rules on the server. */
+@@ -72,6 +73,7 @@ export default function App() {
+             <Route path="location" element={<LocationPage />} />
+             <Route path="leaves" element={<LeaveRequests />} />
+             <Route path="live" element={<LiveLocation />} />
++            <Route path="outside" element={<OutsideCampus />} />
+             <Route path="reports" element={<Reports />} />
+             <Route path="users" element={<Users />} />
+             <Route path="audit-logs" element={<AuditLogs />} />
+@@ -82,7 +84,7 @@ export default function App() {
+           <Route path="/student" element={<StudentLayout />}>{portal}</Route>
+         </Route>
+         <Route element={<RequireRole roles={["FACULTY"]} />}>
+-          <Route path="/faculty" element={<EmployeeLayout />}>{portal}</Route>
++          <Route path="/faculty" element={<FacultyLayout />}>{portal}<Route path="outside" element={<OutsideCampus />} /></Route>
+         </Route>
+         <Route element={<RequireRole roles={["STAFF"]} />}>
+           <Route path="/staff" element={<EmployeeLayout />}>{portal}</Route>
+diff --git a/frontend/src/components/Chrome.tsx b/frontend/src/components/Chrome.tsx
+index 184a1c8..62ef8ce 100644
+--- a/frontend/src/components/Chrome.tsx
++++ b/frontend/src/components/Chrome.tsx
+@@ -5,13 +5,13 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
+ import { useTheme } from "@/lib/theme";
+ import { cn } from "@/lib/utils";
+ 
+-export const iconButton = "glass grid h-10 w-10 shrink-0 place-items-center rounded-xl text-slate-600 transition hover:text-brand-600";
++export const iconButton = "panel grid h-10 w-10 shrink-0 place-items-center rounded-xl text-slate-600 transition hover:text-brand-600";
+ 
+ export function Brand({ inverted }: { inverted?: boolean }) {
+   return (
+     <div className="flex items-center gap-2.5">
+-      <span className="shine grid h-9 w-9 place-items-center rounded-xl text-white"><ScanFace className="h-5 w-5" aria-hidden /></span>
+-      <span className={cn("font-display text-lg font-bold tracking-tight", inverted ? "text-white" : "text-navy")}>SmartAttend</span>
++      <span className="bg-brand-600 grid h-9 w-9 place-items-center rounded-xl text-white"><ScanFace className="h-5 w-5" aria-hidden /></span>
++      <span className={cn("font-display text-lg font-bold tracking-tight", inverted ? "text-white" : "text-navy")}>CampusPresence</span>
+     </div>
+   );
+ }
+@@ -44,7 +44,7 @@ export function Dropdown({ label, trigger, triggerClass = iconButton, children }
+       <AnimatePresence>
+         {open && (
+           <motion.div initial={{ opacity: 0, y: -6, scale: 0.97 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: -6 }} transition={{ duration: 0.14 }}
+-            className="glass-strong absolute right-0 top-[calc(100%+0.5rem)] z-50 w-60 rounded-2xl p-2">
++            className="panel shadow-float absolute right-0 top-[calc(100%+0.5rem)] z-50 w-60 rounded-2xl p-2">
+             {children(() => setOpen(false))}
+           </motion.div>
+         )}
+diff --git a/frontend/src/components/DutyTracker.tsx b/frontend/src/components/DutyTracker.tsx
+index 90ec5fd..c51d9eb 100644
+--- a/frontend/src/components/DutyTracker.tsx
++++ b/frontend/src/components/DutyTracker.tsx
+@@ -57,7 +57,7 @@ export function DutyTracker() {
+ 
+   if (!state?.active) return null;
+   return (
+-    <div className="glass no-print mb-4 flex flex-wrap items-center gap-3 rounded-2xl p-3 text-sm" role="status">
++    <div className="panel no-print mb-4 flex flex-wrap items-center gap-3 rounded-2xl p-3 text-sm" role="status">
+       {sharing ? <Radio className="h-5 w-5 shrink-0 text-emerald-600" /> : <MapPin className="h-5 w-5 shrink-0 text-brand-600" />}
+       <p className="min-w-0 flex-1 basis-52">
+         <b className="text-navy">{sharing ? "Sharing your location while on duty" : "Share your location while on duty?"}</b>
+diff --git a/frontend/src/components/MapView.tsx b/frontend/src/components/MapView.tsx
+new file mode 100644
+index 0000000..a51f0c7
+--- /dev/null
++++ b/frontend/src/components/MapView.tsx
+@@ -0,0 +1,132 @@
++import L from "leaflet";
++import "leaflet/dist/leaflet.css";
++import { useEffect, useRef, useState } from "react";
++import { loadGoogleMaps, onMapsRejected } from "@/lib/maps";
++
++export interface Spot { latitude: number; longitude: number; label: string; tone?: "good" | "bad" | "brand" }
++
++interface Props {
++  circle?: { latitude: number; longitude: number; radius: number; dashed?: boolean } | null;
++  spots?: Spot[];
++  line?: boolean;
++  /** Makes the map editable: click it, or drag the first spot. */
++  onPick?: (latitude: number, longitude: number) => void;
++  className?: string;
++}
++
++const COLORS = { good: "#0f9d6e", bad: "#e11d48", brand: "#2456e6" };
++const INDIA = { lat: 20.5937, lng: 78.9629 };
++
++function GoogleSurface({ circle, spots = [], line, onPick, className }: Props) {
++  const holder = useRef<HTMLDivElement>(null);
++  const map = useRef<any>(null);
++  const drawn = useRef<any[]>([]);
++  const framed = useRef("");
++  const pick = useRef(onPick);
++  pick.current = onPick;
++
++  useEffect(() => {
++    const g = window.google.maps;
++    map.current = new g.Map(holder.current, { center: INDIA, zoom: 4, streetViewControl: false, fullscreenControl: false });
++    const click = map.current.addListener("click", (e: any) => pick.current?.(e.latLng.lat(), e.latLng.lng()));
++    return () => click.remove();
++  }, []);
++
++  useEffect(() => {
++    const g = window.google.maps;
++    drawn.current.forEach((item) => item.setMap(null));
++    drawn.current = [];
++    const bounds = new g.LatLngBounds();
++    const path = spots.map((s) => ({ lat: s.latitude, lng: s.longitude }));
++    if (circle) {
++      const ring = new g.Circle({ map: map.current, center: { lat: circle.latitude, lng: circle.longitude }, radius: circle.radius, clickable: false,
++        strokeColor: COLORS.brand, strokeWeight: 2, strokeOpacity: circle.dashed ? 0.4 : 0.9, fillColor: COLORS.brand, fillOpacity: 0.1 });
++      drawn.current.push(ring);
++      bounds.union(ring.getBounds());
++    }
++    spots.forEach((spot, i) => {
++      const marker = new g.Marker({ map: map.current, position: path[i], title: spot.label, draggable: Boolean(onPick) && i === 0,
++        ...(onPick ? {} : { icon: { path: g.SymbolPath.CIRCLE, scale: 7, fillColor: COLORS[spot.tone ?? "brand"], fillOpacity: 1, strokeColor: "#fff", strokeWeight: 2 } }) });
++      if (onPick) marker.addListener("dragend", (e: any) => pick.current?.(e.latLng.lat(), e.latLng.lng()));
++      drawn.current.push(marker);
++      bounds.extend(path[i]);
++    });
++    if (line && path.length > 1) drawn.current.push(new g.Polyline({ map: map.current, path, strokeColor: COLORS.brand, strokeWeight: 3 }));
++    // While editing, only reframe when the chosen point leaves the view.
++    const key = JSON.stringify(onPick ? [] : [path, circle]);
++    const hidden = map.current.getBounds?.() && path[0] && !map.current.getBounds().contains(path[0]);
++    if (!bounds.isEmpty() && (framed.current !== key || hidden)) {
++      framed.current = key;
++      map.current.fitBounds(bounds, 32);
++    }
++  }, [circle, spots, line, onPick]);
++
++  return <div ref={holder} className={className} />;
++}
++
++function LeafletSurface({ circle, spots = [], line, onPick, className }: Props) {
++  const holder = useRef<HTMLDivElement>(null);
++  const map = useRef<L.Map | null>(null);
++  const layer = useRef<L.LayerGroup | null>(null);
++  const framed = useRef("");
++  const pick = useRef(onPick);
++  pick.current = onPick;
++
++  useEffect(() => {
++    const instance = L.map(holder.current!).setView(INDIA, 4);
++    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "&copy; OpenStreetMap contributors" }).addTo(instance);
++    instance.on("click", (e) => pick.current?.(e.latlng.lat, e.latlng.lng));
++    map.current = instance;
++    layer.current = L.layerGroup().addTo(instance);
++    return () => { instance.remove(); map.current = layer.current = null; };
++  }, []);
++
++  useEffect(() => {
++    if (!map.current || !layer.current) return;
++    layer.current.clearLayers();
++    const points = spots.map((s) => L.latLng(s.latitude, s.longitude));
++    const bounds = L.latLngBounds(points);
++    if (circle) {
++      const centre = L.latLng(circle.latitude, circle.longitude);
++      L.circle(centre, { radius: circle.radius, color: COLORS.brand, fillOpacity: 0.1, dashArray: circle.dashed ? "6 6" : undefined, interactive: false }).addTo(layer.current);
++      bounds.extend(centre.toBounds(circle.radius * 2));
++    }
++    if (line && points.length > 1) L.polyline(points, { color: COLORS.brand, weight: 3 }).addTo(layer.current);
++    spots.forEach((spot, i) => {
++      const tooltip = document.createElement("span");
++      tooltip.textContent = spot.label; // names are user data: never pass them as HTML
++      if (onPick && i === 0) {
++        const marker = L.marker(points[i], { draggable: true, title: spot.label,
++          icon: L.divIcon({ className: "", iconSize: [22, 22], iconAnchor: [11, 11], html: '<span style="display:block;width:22px;height:22px;border-radius:50%;background:#2456e6;border:4px solid #fff;box-shadow:0 2px 8px rgb(0 0 0 / .4)"></span>' }) });
++        marker.on("dragend", () => { const p = marker.getLatLng(); pick.current?.(p.lat, p.lng); });
++        marker.addTo(layer.current!);
++      } else {
++        L.circleMarker(points[i], { radius: 7, color: "#fff", weight: 2, fillOpacity: 1, fillColor: COLORS[spot.tone ?? "brand"] }).bindTooltip(tooltip).addTo(layer.current!);
++      }
++    });
++    const key = JSON.stringify(onPick ? [] : [spots, circle]);
++    const hidden = points[0] && framed.current !== "" && !map.current.getBounds().contains(points[0]);
++    if (bounds.isValid() && (framed.current !== key || hidden)) {
++      framed.current = key;
++      map.current.fitBounds(bounds.pad(0.1), { maxZoom: 17 });
++    }
++  }, [circle, spots, line, onPick]);
++
++  return <div ref={holder} className={className} />;
++}
++
++export function MapView({ className = "h-80", ...props }: Props) {
++  const [google, setGoogle] = useState<boolean | null>(null);
++  useEffect(() => {
++    let alive = true;
++    const off = onMapsRejected(() => setGoogle(false));
++    void loadGoogleMaps().then((ok) => alive && setGoogle(ok));
++    return () => { alive = false; off(); };
++  }, []);
++  const size = `w-full overflow-hidden rounded-2xl ${className}`;
++  return (
++    <div role="region" aria-label="Map">
++      {google === null ? <div className={`${size} animate-pulse bg-slate-100`} /> : google ? <GoogleSurface {...props} className={size} /> : <LeafletSurface {...props} className={size} />}
++    </div>
++  );
++}
+diff --git a/frontend/src/components/TrailMap.tsx b/frontend/src/components/TrailMap.tsx
+index ebb5fae..c5f559d 100644
+--- a/frontend/src/components/TrailMap.tsx
++++ b/frontend/src/components/TrailMap.tsx
+@@ -1,43 +1,15 @@
+-import L from "leaflet";
+-import "leaflet/dist/leaflet.css";
+-import { useEffect, useRef } from "react";
+-import type { CampusLocation, Ping } from "@/lib/types";
++import { useMemo } from "react";
++import type { CampusLocation } from "@/lib/types";
++import { MapView } from "./MapView";
+ 
+ export interface Pin { latitude: number; longitude: number; label: string; inside: boolean | null }
+ 
+ /** Campus circle plus positions; `line` joins them into a trail. */
+-export function TrailMap({ campus, pins, line, className = "h-80" }: { campus?: CampusLocation; pins: (Pin | (Ping & { label: string }))[]; line?: boolean; className?: string }) {
+-  const holder = useRef<HTMLDivElement>(null);
+-  const map = useRef<L.Map | null>(null);
+-  const layer = useRef<L.LayerGroup | null>(null);
+-
+-  useEffect(() => {
+-    const instance = L.map(holder.current!).setView([20.5937, 78.9629], 4);
+-    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "&copy; OpenStreetMap contributors" }).addTo(instance);
+-    map.current = instance;
+-    layer.current = L.layerGroup().addTo(instance);
+-    return () => { instance.remove(); map.current = layer.current = null; };
+-  }, []);
+-
+-  useEffect(() => {
+-    if (!map.current || !layer.current) return;
+-    layer.current.clearLayers();
+-    const points = pins.map((p) => L.latLng(p.latitude, p.longitude));
+-    const bounds = L.latLngBounds(points);
+-    if (campus?.latitude != null && campus.longitude != null) {
+-      const centre = L.latLng(campus.latitude, campus.longitude);
+-      L.circle(centre, { radius: campus.radius_m, color: "#5b3df5", fillOpacity: 0.08, dashArray: "6 6" }).addTo(layer.current);
+-      bounds.extend(centre.toBounds(campus.radius_m * 2));
+-    }
+-    if (line && points.length > 1) L.polyline(points, { color: "#5b3df5", weight: 3 }).addTo(layer.current);
+-    pins.forEach((pin, i) => {
+-      const tooltip = document.createElement("span");
+-      tooltip.textContent = pin.label; // names are user data: never pass them as HTML
+-      L.circleMarker(points[i], { radius: 7, color: "#fff", weight: 2, fillOpacity: 1, fillColor: pin.inside === false ? "#e11d48" : "#0f9d6e" })
+-        .bindTooltip(tooltip).addTo(layer.current!);
+-    });
+-    if (bounds.isValid()) map.current.fitBounds(bounds.pad(0.1), { maxZoom: 17 });
+-  }, [campus, pins, line]);
+-
+-  return <div ref={holder} className={`w-full rounded-2xl ${className}`} aria-label="Map of recorded positions" />;
++export function TrailMap({ campus, pins, line, className }: { campus?: CampusLocation; pins: Pin[]; line?: boolean; className?: string }) {
++  const circle = useMemo(
++    () => (campus?.latitude != null && campus.longitude != null ? { latitude: campus.latitude, longitude: campus.longitude, radius: campus.radius_m } : null),
++    [campus],
++  );
++  const spots = useMemo(() => pins.map((p) => ({ latitude: p.latitude, longitude: p.longitude, label: p.label, tone: p.inside === false ? ("bad" as const) : ("good" as const) })), [pins]);
++  return <MapView circle={circle} spots={spots} line={line} className={className} />;
+ }
+diff --git a/frontend/src/components/layout/Layouts.tsx b/frontend/src/components/layout/Layouts.tsx
+index e0cbcd4..4b68560 100644
+--- a/frontend/src/components/layout/Layouts.tsx
++++ b/frontend/src/components/layout/Layouts.tsx
+@@ -1,7 +1,7 @@
+ import { motion } from "framer-motion";
+ import {
+   BarChart3, Building2, CalendarDays, CalendarOff, Radio, Zap, ClipboardCheck, GraduationCap, History, LayoutDashboard, LogOut, MapPin,
+-  Menu, ScanFace, ScrollText, Settings, UserCog, UserRound, Users, Briefcase, KeyRound, X, type LucideIcon,
++  Menu, MapPinOff, ScanFace, ScrollText, Settings, UserCog, UserRound, Users, Briefcase, KeyRound, X, type LucideIcon,
+ } from "lucide-react";
+ import { Suspense, useState } from "react";
+ import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
+@@ -23,6 +23,7 @@ const ADMIN_NAV: Item[] = [
+   { to: "attendance", label: "Attendance Management", icon: ClipboardCheck },
+   { to: "leaves", label: "Leave Requests", icon: CalendarOff },
+   { to: "live", label: "Live Location", icon: Radio },
++  { to: "outside", label: "Outside Campus", icon: MapPinOff },
+   { to: "location", label: "Location & Geofence", icon: MapPin },
+   { to: "reports", label: "Reports", icon: BarChart3 },
+   { to: "users", label: "User Management", icon: UserCog },
+@@ -42,29 +43,29 @@ const portalNav = (profileLabel: string): Item[] => [
+ const ADMIN_GROUPS: [string, string[]][] = [
+   ["", ["dashboard"]],
+   ["People", ["students", "faculty", "staff", "departments", "enrollment"]],
+-  ["Attendance", ["attendance", "leaves", "live", "location", "reports"]],
++  ["Attendance", ["attendance", "leaves", "live", "outside", "location", "reports"]],
+   ["System", ["users", "audit-logs", "settings"]],
+ ];
+ 
+ function SideNav({ items, admin, onNavigate }: { items: Item[]; admin: boolean; onNavigate?: () => void }) {
+   const { user, logout } = useAuth();
+   const base = `/${user!.role.toLowerCase()}`;
+-  const idle = "text-white/70 hover:bg-white/10 hover:text-white";
++  const idle = admin ? "text-slate-300 hover:bg-white/10 hover:text-white" : "text-slate-600 hover:bg-brand-50 hover:text-navy";
+   const row = "flex items-center gap-3 rounded-[0.7rem] px-3 py-2 text-sm font-medium transition-colors";
+   const link = ({ to, label, icon: Icon }: Item) => (
+     <NavLink key={to} to={`${base}/${to}`} onClick={onNavigate}
+-      className={({ isActive }) => cn(row, isActive ? "shine font-semibold text-white" : idle)}>
++      className={({ isActive }) => cn(row, isActive ? "bg-brand-600 font-semibold text-white" : idle)}>
+       <Icon className="h-[18px] w-[18px]" aria-hidden />{label}
+     </NavLink>
+   );
+   return (
+-    <div className="rail flex h-full flex-col text-white">
+-      <div className="px-5 py-5"><Brand inverted /></div>
++    <div className={cn("flex h-full flex-col", admin ? "bg-[#101c3d] text-white" : "border-r border-slate-200/70 bg-surface")}>
++      <div className="px-5 py-5"><Brand inverted={admin} /></div>
+       <nav className="flex-1 overflow-y-auto px-3 pb-3" aria-label="Main">
+         {admin
+           ? ADMIN_GROUPS.map(([group, keys]) => (
+               <div key={group} className="mb-3 space-y-0.5">
+-                {group && <p className="px-3 pb-1 pt-1 text-xs text-white/40">{group}</p>}
++                {group && <p className="px-3 pb-1 pt-1 text-xs text-slate-500">{group}</p>}
+                 {items.filter((item) => keys.includes(item.to)).map(link)}
+               </div>
+             ))
+@@ -73,11 +74,11 @@ function SideNav({ items, admin, onNavigate }: { items: Item[]; admin: boolean;
+           <KeyRound className="h-[18px] w-[18px]" aria-hidden />Change Password
+         </NavLink>
+       </nav>
+-      <div className="m-3 flex items-center gap-3 rounded-2xl border border-white/10 bg-white/10 p-3">
++      <div className={cn("flex items-center gap-3 border-t p-4", admin ? "border-white/10" : "border-slate-200/70")}>
+         <Avatar name={user!.name} />
+         <div className="min-w-0 flex-1">
+-          <p className={"truncate text-sm font-semibold"}>{user!.name}</p>
+-          <p className="truncate text-xs text-white/60">{titleCase(user!.role)}, {user!.code}</p>
++          <p className={cn("truncate text-sm font-semibold", admin ? "text-white" : "text-navy")}>{user!.name}</p>
++          <p className="truncate text-xs text-slate-400">{titleCase(user!.role)}, {user!.code}</p>
+         </div>
+         <button onClick={logout} aria-label="Sign out" title="Sign out" className={cn("rounded-lg p-2", idle)}><LogOut className="h-[18px] w-[18px]" aria-hidden /></button>
+       </div>
+@@ -95,9 +96,9 @@ function Shell({ items, bottomNav }: { items: Item[]; bottomNav?: boolean }) {
+     <div className="min-h-dvh lg:pl-64">
+       <aside className="no-print fixed inset-y-0 left-0 z-20 hidden w-64 lg:block"><SideNav items={items} admin={!bottomNav} /></aside>
+ 
+-      <header className="no-print sticky top-0 z-30 flex items-center gap-2 px-4 py-3 backdrop-blur-md sm:px-6 lg:px-8">
++      <header className="no-print sticky top-0 z-30 flex items-center gap-2 border-b border-slate-200/70 bg-surface/95 px-4 py-3 sm:px-6 lg:border-0 lg:bg-canvas/95 lg:px-8">
+         <button className={cn(iconButton, "lg:hidden")} aria-label="Open menu" onClick={() => setOpen(true)}><Menu className="h-5 w-5" /></button>
+-        <div className="lg:hidden [&_span:last-child]:max-[22rem]:hidden"><Brand /></div>
++        <div className="min-w-0 lg:hidden [&>div>span:first-child]:hidden [&>div>span:last-child]:block [&>div>span:last-child]:truncate"><Brand /></div>
+         <p className="hidden text-sm text-slate-500 lg:block">{todayLabel}</p>
+         <div className="ml-auto flex items-center gap-2">
+           <QuickActions />
+@@ -123,12 +124,12 @@ function Shell({ items, bottomNav }: { items: Item[]; bottomNav?: boolean }) {
+       </main>
+ 
+       {bottomNav && (
+-        <nav aria-label="Quick" className="no-print fixed inset-x-0 bottom-0 glass-strong z-20 grid grid-cols-5 rounded-t-2xl px-1 pb-[env(safe-area-inset-bottom)] shadow-[0_-6px_20px_-12px_rgb(15_23_42/0.2)] lg:hidden">
++        <nav aria-label="Quick" className="no-print fixed inset-x-0 bottom-0 panel shadow-float z-20 grid grid-cols-5 rounded-t-2xl px-1 pb-[env(safe-area-inset-bottom)] shadow-[0_-6px_20px_-12px_rgb(15_23_42/0.2)] lg:hidden">
+           {items.filter((item) => item.short).map(({ to, short, icon: Icon }) => (
+             <NavLink key={to} to={`${base}/${to}`}
+               className={({ isActive }) => cn("flex flex-col items-center gap-1 py-2 text-[11px] font-semibold", isActive ? "text-brand-600" : "text-slate-400")}>
+               {to === "attendance"
+-                ? <span className="shine -mt-7 grid h-14 w-14 place-items-center rounded-full text-white ring-4 ring-white dark:ring-ink"><Icon className="h-7 w-7" aria-hidden /></span>
++                ? <span className="bg-brand-600 -mt-7 grid h-14 w-14 place-items-center rounded-full text-white ring-4 ring-white dark:ring-ink"><Icon className="h-7 w-7" aria-hidden /></span>
+                 : <Icon className="h-6 w-6" aria-hidden />}
+               {short}
+             </NavLink>
+@@ -177,3 +178,4 @@ function ProfileMenu() {
+ export const AdminLayout = () => <Shell items={ADMIN_NAV} />;
+ export const StudentLayout = () => <Shell items={portalNav("Profile")} bottomNav />;
+ export const EmployeeLayout = () => <Shell items={portalNav("My Profile")} bottomNav />;
++export const FacultyLayout = () => <Shell items={[...portalNav("My Profile"), { to: "outside", label: "Outside Campus", icon: MapPinOff }]} bottomNav />;
+diff --git a/frontend/src/components/outside.tsx b/frontend/src/components/outside.tsx
+new file mode 100644
+index 0000000..4d9248a
+--- /dev/null
++++ b/frontend/src/components/outside.tsx
+@@ -0,0 +1,20 @@
++import { RotateCcw, TriangleAlert } from "lucide-react";
++import { Link } from "react-router-dom";
++import type { AttendanceRecord } from "@/lib/types";
++
++/** Shown to a member whose check-in or check-out was recorded off campus today. */
++export function RetakeNotice({ record, base }: { record: AttendanceRecord; base: string }) {
++  if (!record.can_retake_check_in && !record.can_retake_check_out) return null;
++  const which = record.can_retake_check_out ? "out" : "in";
++  return (
++    <div className="rounded-2xl border border-amber-200 bg-amber-50 p-4 text-left">
++      <p className="flex items-start gap-2 text-sm font-semibold text-amber-800">
++        <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
++        Your check-{which} was recorded outside campus. Retake it once you're inside.
++      </p>
++      <Link to={`${base}/attendance?retake=${which}`} className="mt-3 flex h-11 items-center justify-center gap-2 rounded-xl border border-amber-200 bg-surface text-sm font-semibold text-navy">
++        <RotateCcw className="h-4 w-4" aria-hidden />Retake check-{which}
++      </Link>
++    </div>
++  );
++}
+diff --git a/frontend/src/components/ui/index.tsx b/frontend/src/components/ui/index.tsx
+index d771d57..3146ae1 100644
+--- a/frontend/src/components/ui/index.tsx
++++ b/frontend/src/components/ui/index.tsx
+@@ -11,7 +11,7 @@ const button = cva(
+   {
+     variants: {
+       variant: {
+-        primary: "shine bg-brand-600 text-white hover:bg-brand-700",
++        primary: "bg-brand-600 text-white hover:bg-brand-700",
+         outline: "border border-slate-200 bg-surface text-slate-700 shadow-sm backdrop-blur hover:bg-brand-50",
+         ghost: "text-slate-600 hover:bg-slate-100",
+         danger: "bg-rose-600 text-white hover:bg-rose-700",
+@@ -36,7 +36,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
+ export const buttonClass = (props: VariantProps<typeof button> = {}) => cn(button(props));
+ 
+ export const Card = ({ className, ...props }: HTMLAttributes<HTMLDivElement>) => (
+-  <div className={cn("glass rounded-2xl p-5 sm:p-6", className)} {...props} />
++  <div className={cn("panel rounded-2xl p-5 sm:p-6", className)} {...props} />
+ );
+ 
+ const control = "h-11 w-full rounded-[0.7rem] border border-slate-200 bg-surface px-3.5 text-base text-slate-800 placeholder:text-slate-400 focus:border-brand-500 focus:outline-none focus:ring-4 focus:ring-brand-100 disabled:bg-slate-50 sm:text-sm";
+@@ -137,7 +137,7 @@ export function Modal({ open, onClose, title, description, children, wide }: { o
+         <Dialog.Overlay className="fixed inset-0 z-40 bg-ink/40 backdrop-blur-sm" />
+         <Dialog.Content
+           aria-describedby={undefined}
+-          className={cn("fixed inset-x-0 bottom-0 z-50 max-h-[92dvh] overflow-y-auto rounded-t-3xl glass-strong p-5 sm:inset-auto sm:left-1/2 sm:top-1/2 sm:w-[calc(100%-2rem)] sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-3xl sm:p-6", wide ? "sm:max-w-3xl" : "sm:max-w-lg")}
++          className={cn("fixed inset-x-0 bottom-0 z-50 max-h-[92dvh] overflow-y-auto rounded-t-3xl panel shadow-float p-5 sm:inset-auto sm:left-1/2 sm:top-1/2 sm:w-[calc(100%-2rem)] sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-3xl sm:p-6", wide ? "sm:max-w-3xl" : "sm:max-w-lg")}
+         >
+           <div className="mb-4 flex items-start justify-between gap-4">
+             <div>
+diff --git a/frontend/src/components/ui/widgets.tsx b/frontend/src/components/ui/widgets.tsx
+index 1ec6dbf..016cf04 100644
+--- a/frontend/src/components/ui/widgets.tsx
++++ b/frontend/src/components/ui/widgets.tsx
+@@ -29,6 +29,17 @@ export function DayWindow({ opens, late, closes, inverted }: { opens: string; la
+   );
+ }
+ 
++/** A figure in a row or grid of figures; the panel around them does the framing. */
++export function Figure({ label, value, note, dot }: { label: string; value: string | number; note?: string; dot?: string }) {
++  return (
++    <div className="min-w-0">
++      <dt className="flex items-center gap-2 text-sm text-slate-500">{dot && <span className={cn("h-2 w-2 shrink-0 rounded-full", dot)} />}{label}</dt>
++      <dd className="mt-1 font-display text-3xl font-bold tabular-nums text-navy">{value}</dd>
++      {note && <dd className="text-xs text-slate-500">{note}</dd>}
++    </div>
++  );
++}
++
+ export function Ring({ value, label, size = 148 }: { value: number | null; label: string; size?: number }) {
+   const radius = 42;
+   const length = 2 * Math.PI * radius;
+diff --git a/frontend/src/index.css b/frontend/src/index.css
+index 5979d50..f94d108 100644
+--- a/frontend/src/index.css
++++ b/frontend/src/index.css
+@@ -1,37 +1,30 @@
+ @import "tailwindcss";
+ 
+-/* Indigo-violet glass over a soft lavender wash. */
++/* Deep college blue for structure, azure for action, marigold for "now" and late. */
+ @theme {
+   --font-sans: "Instrument Sans Variable", ui-sans-serif, system-ui, sans-serif;
+   --font-display: "Bricolage Grotesque Variable", "Instrument Sans Variable", ui-sans-serif, sans-serif;
+-  --color-surface: #ffffffb3;
+-  --color-navy: #1c1650;
+-  --color-ink: #1b1650;
++  --color-canvas: #f3f6fc;
++  --color-surface: #ffffff;
++  --color-ink: #101c3d;
++  --color-navy: #101c3d;
+   --color-marigold: #f5a524;
+-  --color-brand-50: #f1eeff;
+-  --color-brand-100: #e5dfff;
+-  --color-brand-200: #cdc2ff;
+-  --color-brand-500: #7257ff;
+-  --color-brand-600: #5b3df5;
+-  --color-brand-700: #4a2ed6;
++  --color-brand-50: #edf3ff;
++  --color-brand-100: #dbe6ff;
++  --color-brand-200: #bdd0ff;
++  --color-brand-500: #3f72f5;
++  --color-brand-600: #2456e6;
++  --color-brand-700: #1b43bd;
++  --shadow-card: 0 1px 2px rgb(16 28 61 / 0.05);
++  --shadow-float: 0 18px 40px -18px rgb(16 28 61 / 0.35);
+ }
+ 
+ @custom-variant dark (&:where(.dark, .dark *));
+ 
+-:root {
+-  --glass: linear-gradient(145deg, rgb(255 255 255 / 0.82), rgb(255 255 255 / 0.56));
+-  --glass-strong: linear-gradient(145deg, rgb(255 255 255 / 0.96), rgb(248 246 255 / 0.9));
+-  --glass-line: rgb(255 255 255 / 0.85);
+-  --glass-shadow: inset 0 1px 0 rgb(255 255 255 / 0.9), 0 0 0 1px rgb(91 61 245 / 0.07), 0 18px 40px -24px rgb(56 36 150 / 0.35);
+-  --backdrop: radial-gradient(60rem 40rem at 8% -5%, #ddd2ff 0, transparent 60%),
+-    radial-gradient(50rem 36rem at 100% 8%, #cfe0ff 0, transparent 62%),
+-    radial-gradient(48rem 40rem at 55% 110%, #ead9ff 0, transparent 60%), #f4f3fd;
+-}
+-
+-/* Dark theme: the slate scale flips, so existing text and fill classes follow. */
+ .dark {
+   color-scheme: dark;
+-  --color-surface: #ffffff12;
++  --color-canvas: #0d1428;
++  --color-surface: #16213f;
+   --color-navy: #f1efff;
+   --color-slate-50: #ffffff0a;
+   --color-slate-100: #ffffff14;
+@@ -43,8 +36,8 @@
+   --color-slate-700: #dddcf2;
+   --color-slate-800: #ecebfa;
+   --color-slate-900: #f7f6ff;
+-  --color-brand-50: #7257ff29;
+-  --color-brand-100: #7257ff3d;
++  --color-brand-50: #3f72f526;
++  --color-brand-100: #3f72f540;
+   --color-emerald-50: #10b98121;
+   --color-emerald-100: #10b98133;
+   --color-emerald-700: #6ee7b7;
+@@ -58,21 +51,18 @@
+   --color-rose-100: #f43f5e33;
+   --color-rose-700: #fda4af;
+   --color-rose-800: #fecdd3;
+-  --glass: linear-gradient(145deg, rgb(58 48 120 / 0.55), rgb(30 26 72 / 0.5));
+-  --glass-strong: linear-gradient(145deg, rgb(40 33 92 / 0.97), rgb(27 22 66 / 0.96));
+-  --glass-line: rgb(255 255 255 / 0.11);
+-  --glass-shadow: inset 0 1px 0 rgb(255 255 255 / 0.09), 0 22px 44px -26px rgb(0 0 0 / 0.7);
+-  --backdrop: radial-gradient(60rem 40rem at 8% -5%, #3b2b8f 0, transparent 60%),
+-    radial-gradient(50rem 36rem at 100% 8%, #17336f 0, transparent 62%),
+-    radial-gradient(48rem 40rem at 55% 110%, #3a1e72 0, transparent 60%), #0e0b26;
+ }
+-.dark .text-brand-600, .dark .text-brand-700 { color: #b7a9ff; }
++.dark .text-brand-600, .dark .text-brand-700 { color: #9db8ff; }
++
++/* Flat panel: white, hairline border, soft shadow. */
++.panel {
++  background: var(--color-surface);
++  border: 1px solid var(--color-slate-200);
++  box-shadow: var(--shadow-card);
++}
+ 
+ body {
+-  @apply font-sans text-slate-800 antialiased;
+-  background: var(--backdrop);
+-  background-attachment: fixed;
+-  min-height: 100dvh;
++  @apply bg-canvas font-sans text-slate-800 antialiased;
+ }
+ 
+ h1, h2, h3, .font-display {
+@@ -80,49 +70,6 @@ h1, h2, h3, .font-display {
+   letter-spacing: -0.015em;
+ }
+ 
+-/* Frosted panel: translucent fill, lit top edge, soft ambient shadow. */
+-.glass {
+-  background: var(--glass);
+-  border: 1px solid var(--glass-line);
+-  box-shadow: var(--glass-shadow);
+-  -webkit-backdrop-filter: blur(16px) saturate(150%);
+-  backdrop-filter: blur(16px) saturate(150%);
+-}
+-.glass-strong {
+-  background: var(--glass-strong);
+-  border: 1px solid var(--glass-line);
+-  box-shadow: var(--glass-shadow), 0 30px 60px -30px rgb(30 20 90 / 0.5);
+-  -webkit-backdrop-filter: blur(20px);
+-  backdrop-filter: blur(20px);
+-}
+-.lift { transition: transform 0.2s, box-shadow 0.2s; }
+-@media (hover: hover) { .lift:hover { transform: translateY(-2px); } }
+-
+-/* Glowing primary action with a sheen that crosses once on hover. */
+-.shine {
+-  position: relative;
+-  overflow: hidden;
+-  isolation: isolate;
+-  background-image: linear-gradient(120deg, #6a45ff, #5b3df5 45%, #4a5cf7);
+-  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.35), 0 10px 24px -10px rgb(91 61 245 / 0.8);
+-}
+-.shine::after {
+-  content: "";
+-  position: absolute;
+-  inset: 0;
+-  z-index: -1;
+-  background: linear-gradient(105deg, transparent 35%, rgb(255 255 255 / 0.38) 50%, transparent 65%);
+-  transform: translateX(-120%);
+-  transition: transform 0.6s ease;
+-}
+-.shine:hover::after { transform: translateX(120%); }
+-
+-/* Indigo sidebar, layered translucency. */
+-.rail {
+-  background: linear-gradient(170deg, rgb(48 34 112 / 0.96), rgb(24 18 66 / 0.97));
+-  box-shadow: inset -1px 0 0 rgb(255 255 255 / 0.08);
+-}
+-
+ /* Checkboxes that mean on/off look like switches. */
+ input[type="checkbox"][role="switch"] {
+   appearance: none;
+diff --git a/frontend/src/lib/maps.ts b/frontend/src/lib/maps.ts
+new file mode 100644
+index 0000000..a20ac94
+--- /dev/null
++++ b/frontend/src/lib/maps.ts
+@@ -0,0 +1,37 @@
++/* Loads Google Maps when the server has a key; callers fall back to OpenStreetMap otherwise. */
++import { get } from "./api";
++
++declare global {
++  interface Window { google?: any; __mapsReady?: () => void; gm_authFailure?: () => void }
++}
++
++let loading: Promise<boolean> | null = null;
++let rejected = false;
++const failures = new Set<() => void>();
++
++/** Runs `listener` if Google rejects the key after the script has loaded. */
++export function onMapsRejected(listener: () => void) {
++  failures.add(listener);
++  return () => void failures.delete(listener);
++}
++
++export function loadGoogleMaps(): Promise<boolean> {
++  if (rejected) return Promise.resolve(false);
++  loading ??= get<{ google_maps_api_key: string }>("/config").then(({ google_maps_api_key: key }) => {
++    if (!key) return false;
++    return new Promise<boolean>((resolve) => {
++      window.__mapsReady = () => resolve(true);
++      window.gm_authFailure = () => {
++        rejected = true;
++        resolve(false);
++        failures.forEach((listener) => listener());
++      };
++      const script = document.createElement("script");
++      script.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(key)}&loading=async&callback=__mapsReady`;
++      script.async = true;
++      script.onerror = () => resolve(false);
++      document.head.append(script);
++    });
++  }).catch(() => { loading = null; return false; });
++  return loading;
++}
+diff --git a/frontend/src/lib/types.ts b/frontend/src/lib/types.ts
+index 4478749..383eee4 100644
+--- a/frontend/src/lib/types.ts
++++ b/frontend/src/lib/types.ts
+@@ -40,6 +40,11 @@ export interface AttendanceRecord {
+   user_id?: number;
+   date: string;
+   check_in_at?: string | null;
++  outside_campus?: boolean;
++  check_out_outside?: boolean;
++  location_verified?: boolean;
++  can_retake_check_in?: boolean;
++  can_retake_check_out?: boolean;
+   check_out_at?: string | null;
+   worked_minutes?: number | null;
+   status: Status;
+diff --git a/frontend/src/main.tsx b/frontend/src/main.tsx
+index 8d14125..4363c55 100644
+--- a/frontend/src/main.tsx
++++ b/frontend/src/main.tsx
+@@ -1,6 +1,5 @@
+ import "@fontsource-variable/bricolage-grotesque";
+ import "@fontsource-variable/instrument-sans";
+-import "leaflet/dist/leaflet.css";
+ import { StrictMode } from "react";
+ import { createRoot } from "react-dom/client";
+ import { BrowserRouter } from "react-router-dom";
+diff --git a/frontend/src/pages/Auth.tsx b/frontend/src/pages/Auth.tsx
+index 733a94b..21d4c81 100644
+--- a/frontend/src/pages/Auth.tsx
++++ b/frontend/src/pages/Auth.tsx
+@@ -1,12 +1,12 @@
+ import { zodResolver } from "@hookform/resolvers/zod";
+ import { motion } from "framer-motion";
+-import { Eye, EyeOff, ScanFace } from "lucide-react";
++import { Check, Eye, EyeOff, ScanFace } from "lucide-react";
+ import { useEffect, useState, type ReactNode } from "react";
+ import { useForm } from "react-hook-form";
+ import { Link, Navigate, useLocation, useNavigate } from "react-router-dom";
+ import { toast } from "sonner";
+ import { z } from "zod";
+-import { Brand, ThemeToggle } from "@/components/Chrome";
++import { ThemeToggle } from "@/components/Chrome";
+ import { Button, Field, Input } from "@/components/ui";
+ import { api, errorMessage } from "@/lib/api";
+ import { homeFor, useAuth } from "@/lib/auth";
+@@ -14,30 +14,53 @@ import type { Member } from "@/lib/types";
+ 
+ const password = z.string().min(8, "At least 8 characters").max(128).regex(/[A-Za-z]/, "Include a letter").regex(/\d/, "Include a number");
+ 
++/** A month of the register, with today picked out. Decorative only. */
++function Register() {
++  return (
++    <div className="grid w-full max-w-sm grid-cols-7 gap-2.5" aria-hidden>
++      {Array.from({ length: 35 }, (_, i) => {
++        const off = i % 7 === 6;
++        const today = i === 23;
++        return (
++          <motion.span key={i} initial={{ opacity: 0, scale: 0.6 }} animate={{ opacity: 1, scale: 1 }} transition={{ delay: 0.15 + i * 0.018 }}
++            className={`grid aspect-square place-items-center rounded-full ${today ? "bg-marigold text-ink ring-4 ring-marigold/30" : off || i > 23 ? "border border-white/20" : "bg-white/15 text-white"}`}>
++            {today ? <ScanFace className="h-5 w-5" /> : !off && i < 23 ? <Check className="h-4 w-4" strokeWidth={3} /> : null}
++          </motion.span>
++        );
++      })}
++    </div>
++  );
++}
++
+ function Frame({ title, subtitle, children }: { title: string; subtitle: string; children: ReactNode }) {
++  const brand = (
++    <div className="flex items-center gap-2.5 font-display text-xl font-bold text-white">
++      <span className="grid h-10 w-10 place-items-center rounded-[0.7rem] bg-white text-ink"><ScanFace className="h-6 w-6" aria-hidden /></span>CampusPresence
++    </div>
++  );
+   return (
+-    <div className="relative flex min-h-dvh flex-col overflow-hidden px-4 py-4">
+-      {/* Two soft orbs for the glass to pick up. */}
+-      <motion.div aria-hidden className="absolute -left-24 top-24 h-80 w-80 rounded-full bg-[#8b5cf6]/40 blur-3xl" animate={{ y: [0, 30, 0] }} transition={{ repeat: Infinity, duration: 9, ease: "easeInOut" }} />
+-      <motion.div aria-hidden className="absolute -right-16 bottom-10 h-96 w-96 rounded-full bg-[#4a5cf7]/35 blur-3xl" animate={{ y: [0, -36, 0] }} transition={{ repeat: Infinity, duration: 11, ease: "easeInOut" }} />
+-      <header className="relative flex items-center justify-between">
+-        <Link to="/" aria-label="Home"><Brand /></Link>
+-        <ThemeToggle />
+-      </header>
+-      <main className="relative flex flex-1 items-center justify-center py-8">
+-        <motion.div initial={{ opacity: 0, y: 18, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} className="glass w-full max-w-md rounded-[2rem] p-6 sm:p-9">
+-          <span className="relative mx-auto mb-5 grid h-20 w-20 place-items-center" aria-hidden>
+-            {["left-0 top-0 rounded-tl-2xl border-l-[3px] border-t-[3px]", "right-0 top-0 rounded-tr-2xl border-r-[3px] border-t-[3px]", "bottom-0 left-0 rounded-bl-2xl border-b-[3px] border-l-[3px]", "bottom-0 right-0 rounded-br-2xl border-b-[3px] border-r-[3px]"].map((corner) => (
+-              <span key={corner} className={`absolute h-6 w-6 border-brand-500 ${corner}`} />
+-            ))}
+-            <span className="shine grid h-14 w-14 place-items-center rounded-2xl text-white"><ScanFace className="h-8 w-8" /></span>
+-          </span>
+-          <h1 className="text-center text-2xl font-bold text-navy sm:text-3xl">{title}</h1>
+-          <p className="mb-6 mt-1.5 text-center text-sm text-slate-500">{subtitle}</p>
++    <div className="relative min-h-dvh bg-surface lg:grid lg:grid-cols-[1.1fr_1fr]">
++      <div className="absolute right-4 top-4 z-10"><ThemeToggle /></div>
++      <aside className="hidden bg-brand-700 p-12 text-white lg:flex lg:flex-col lg:justify-between xl:p-16">
++        {brand}
++        <div>
++          <Register />
++          <h2 className="mt-10 max-w-md text-4xl font-bold leading-[1.1] xl:text-5xl">Your attendance, marked in one look.</h2>
++          <p className="mt-4 max-w-sm text-brand-100">Open the app on campus, look at your camera and you're in.</p>
++        </div>
++        <p className="text-sm text-brand-200">Face data is used only to verify attendance.</p>
++      </aside>
++      <div className="bg-brand-700 px-6 pb-16 pt-10 lg:hidden">
++        {brand}
++        <p className="mt-6 max-w-xs font-display text-2xl font-bold leading-snug text-white">Your attendance, marked in one look.</p>
++      </div>
++      <main className="relative -mt-7 flex justify-center rounded-t-[1.75rem] bg-surface px-6 py-8 lg:mt-0 lg:items-center lg:rounded-none">
++        <div className="w-full max-w-sm">
++          <h1 className="text-3xl font-bold text-navy">{title}</h1>
++          <p className="mb-7 mt-1.5 text-slate-500">{subtitle}</p>
+           {children}
+-        </motion.div>
++        </div>
+       </main>
+-      <p className="relative text-center text-xs text-slate-500">Face data is used only to verify attendance.</p>
+     </div>
+   );
+ }
+@@ -116,7 +139,7 @@ export function Login() {
+   });
+ 
+   return (
+-    <Frame title="Login to your account" subtitle="Access your attendance dashboard.">
++    <Frame title="Welcome back" subtitle="Sign in with your college ID or email.">
+       <form onSubmit={submit} noValidate className="space-y-4">
+         <Field label="ID or email" error={form.formState.errors.identifier?.message}>
+           <Input autoComplete="username" autoCapitalize="none" {...form.register("identifier")} />
+diff --git a/frontend/src/pages/Landing.tsx b/frontend/src/pages/Landing.tsx
+index 7971b04..e9f069f 100644
+--- a/frontend/src/pages/Landing.tsx
++++ b/frontend/src/pages/Landing.tsx
+@@ -29,23 +29,23 @@ function Campus() {
+   return (
+     <svg viewBox="0 0 440 380" className="w-full" role="img" aria-label="College building inside its attendance radius">
+       <defs>
+-        <linearGradient id="wall" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stopColor="#ffffff" /><stop offset="1" stopColor="#d9d2ff" /></linearGradient>
+-        <linearGradient id="glassPane" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stopColor="#8b74ff" /><stop offset="1" stopColor="#4a5cf7" /></linearGradient>
++        <linearGradient id="wall" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stopColor="#ffffff" /><stop offset="1" stopColor="#dbe6ff" /></linearGradient>
++        <linearGradient id="glassPane" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stopColor="#3f72f5" /><stop offset="1" stopColor="#1b43bd" /></linearGradient>
+       </defs>
+-      <ellipse cx="220" cy="300" rx="196" ry="56" fill="rgb(114 87 255 / 0.14)" />
+-      <motion.ellipse cx="220" cy="300" rx="196" ry="56" fill="none" stroke="#7257ff" strokeWidth="2.5" strokeDasharray="8 8"
++      <ellipse cx="220" cy="300" rx="196" ry="56" fill="rgb(63 114 245 / 0.14)" />
++      <motion.ellipse cx="220" cy="300" rx="196" ry="56" fill="none" stroke="#3f72f5" strokeWidth="2.5" strokeDasharray="8 8"
+         initial={{ pathLength: 0, opacity: 0 }} animate={{ pathLength: 1, opacity: 1 }} transition={{ duration: 1.2 }} />
+-      <path d="M128 132 220 82l92 50Z" fill="#6a45ff" />
++      <path d="M128 132 220 82l92 50Z" fill="#2456e6" />
+       <rect x="72" y="150" width="296" height="140" rx="10" fill="url(#wall)" />
+-      <rect x="150" y="130" width="140" height="160" rx="8" fill="url(#wall)" stroke="#c3b8ff" />
++      <rect x="150" y="130" width="140" height="160" rx="8" fill="url(#wall)" stroke="#bdd0ff" />
+       {windows.filter(([col]) => col !== 2).map(([col, row]) => (
+         <rect key={`${col}-${row}`} x={92 + col * 58} y={168 + row * 36} width="26" height="24" rx="4" fill="url(#glassPane)" opacity={0.9} />
+       ))}
+-      <circle cx="220" cy="164" r="17" fill="#fff" stroke="#6a45ff" strokeWidth="3" />
+-      <path d="M220 155v10l7 4" stroke="#6a45ff" strokeWidth="3" fill="none" strokeLinecap="round" />
++      <circle cx="220" cy="164" r="17" fill="#fff" stroke="#2456e6" strokeWidth="3" />
++      <path d="M220 155v10l7 4" stroke="#2456e6" strokeWidth="3" fill="none" strokeLinecap="round" />
+       <rect x="196" y="232" width="48" height="58" rx="24" fill="url(#glassPane)" />
+       <motion.g initial={{ y: -14, opacity: 0 }} animate={{ y: 0, opacity: 1 }} transition={{ delay: 0.7, type: "spring" }}>
+-        <path d="M352 196c0-20 14-34 32-34s32 14 32 34c0 24-32 52-32 52s-32-28-32-52Z" fill="#5b3df5" />
++        <path d="M352 196c0-20 14-34 32-34s32 14 32 34c0 24-32 52-32 52s-32-28-32-52Z" fill="#2456e6" />
+         <circle cx="384" cy="196" r="12" fill="#fff" />
+       </motion.g>
+     </svg>
+@@ -58,7 +58,7 @@ export default function Landing() {
+   return (
+     <div className="mx-auto max-w-6xl px-4 pb-10 sm:px-6">
+       <header className="sticky top-0 z-20 py-3">
+-        <nav className="glass flex items-center gap-3 rounded-2xl px-3 py-2.5 sm:px-4" aria-label="Main">
++        <nav className="panel flex items-center gap-3 rounded-2xl px-3 py-2.5 sm:px-4" aria-label="Main">
+           <Brand />
+           <div className="ml-auto hidden items-center gap-6 text-sm font-medium text-slate-600 md:flex">
+             <a href="#features" className="hover:text-brand-600">Features</a>
+@@ -73,7 +73,7 @@ export default function Landing() {
+ 
+       <section className="grid items-center gap-8 py-8 lg:grid-cols-2 lg:py-16">
+         <motion.div initial={{ opacity: 0, y: 16 }} animate={{ opacity: 1, y: 0 }}>
+-          <h1 className="text-4xl font-bold leading-[1.05] text-navy sm:text-6xl">AI-powered <span className="text-brand-600">attendance</span> management</h1>
++          <h1 className="text-4xl font-bold leading-[1.05] text-navy sm:text-6xl">AI-powered attendance management</h1>
+           <p className="mt-5 max-w-md text-lg text-slate-600">Secure, location-based attendance using face recognition for students, faculty and staff.</p>
+           <ul className="mt-6 space-y-2.5">
+             {POINTS.map((point) => <li key={point} className="flex items-center gap-2.5 font-medium text-slate-700"><CheckCircle2 className="h-5 w-5 text-brand-600" />{point}</li>)}
+@@ -83,10 +83,10 @@ export default function Landing() {
+             <a href="#how" className={buttonClass({ size: "lg", variant: "outline" })}>See how it works</a>
+           </div>
+         </motion.div>
+-        <div className="glass relative rounded-[2rem] p-4 sm:p-6">
++        <div className="panel relative rounded-3xl p-4 sm:p-6">
+           <Campus />
+-          <div className="glass-strong absolute left-4 top-4 flex items-center gap-3 rounded-2xl p-3 sm:left-6 sm:top-6">
+-            <span className="shine grid h-11 w-11 place-items-center rounded-xl text-white"><ScanFace className="h-6 w-6" /></span>
++          <div className="panel shadow-float absolute left-4 top-4 flex items-center gap-3 rounded-2xl p-3 sm:left-6 sm:top-6">
++            <span className="bg-brand-600 grid h-11 w-11 place-items-center rounded-xl text-white"><ScanFace className="h-6 w-6" /></span>
+             <p className="text-sm"><b className="block text-navy">Face verified</b><span className="text-slate-500">Within college radius</span></p>
+           </div>
+         </div>
+@@ -96,7 +96,7 @@ export default function Landing() {
+         <h2 className="text-3xl font-bold text-navy">Everything the register did, and more</h2>
+         <div className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+           {FEATURES.map(([Icon, title, text]) => (
+-            <article key={title} className="glass lift rounded-2xl p-5">
++            <article key={title} className="panel rounded-2xl p-5">
+               <span className="grid h-11 w-11 place-items-center rounded-xl bg-brand-100 text-brand-600"><Icon className="h-5 w-5" /></span>
+               <h3 className="mt-4 text-lg font-bold text-navy">{title}</h3>
+               <p className="mt-1 text-sm leading-relaxed text-slate-500">{text}</p>
+@@ -107,10 +107,10 @@ export default function Landing() {
+ 
+       <section id="how" className="scroll-mt-24 py-8">
+         <h2 className="text-3xl font-bold text-navy">How it works</h2>
+-        <ol className="glass mt-6 grid gap-6 rounded-3xl p-6 md:grid-cols-3">
++        <ol className="panel mt-6 grid gap-6 rounded-3xl p-6 md:grid-cols-3">
+           {STEPS.map(([title, text], i) => (
+             <li key={title}>
+-              <span className="shine grid h-9 w-9 place-items-center rounded-full font-display font-bold text-white">{i + 1}</span>
++              <span className="bg-brand-600 grid h-9 w-9 place-items-center rounded-full font-display font-bold text-white">{i + 1}</span>
+               <h3 className="mt-3 text-lg font-bold text-navy">{title}</h3>
+               <p className="mt-1 text-sm text-slate-500">{text}</p>
+             </li>
+@@ -119,7 +119,7 @@ export default function Landing() {
+       </section>
+ 
+       <footer className={cn("mt-6 flex flex-col items-center gap-2 border-t border-slate-200 py-6 text-sm text-slate-500 sm:flex-row sm:justify-between")}>
+-        <span>SmartAttend</span><span>Face data is used only to verify attendance.</span>
++        <span>CampusPresence</span><span>Face data is used only to verify attendance.</span>
+       </footer>
+     </div>
+   );
+diff --git a/frontend/src/pages/Outside.tsx b/frontend/src/pages/Outside.tsx
+new file mode 100644
+index 0000000..496a988
+--- /dev/null
++++ b/frontend/src/pages/Outside.tsx
+@@ -0,0 +1,53 @@
++import { MapPinOff } from "lucide-react";
++import { useState } from "react";
++import { Avatar, Badge, Card, EmptyState, ErrorState, Field, Input, PageHeader, PageSkeleton } from "@/components/ui";
++import { get } from "@/lib/api";
++import { useAuth } from "@/lib/auth";
++import type { AttendanceRecord } from "@/lib/types";
++import { useQuery } from "@/lib/useQuery";
++import { formatDate, formatTime, titleCase, todayIST } from "@/lib/utils";
++
++type Row = AttendanceRecord & { user_id: number; name: string; code: string; role: string; department: string | null; position?: [number, number] };
++
++const metres = (value: number | null | undefined) =>
++  value == null ? "distance unknown" : value < 1000 ? `${Math.round(value)} m from college` : `${(value / 1000).toFixed(1)} km from college`;
++
++export default function OutsideCampus() {
++  const admin = useAuth().user!.role === "ADMIN";
++  const [from, setFrom] = useState(todayIST());
++  const [to, setTo] = useState(todayIST());
++  const { data, error, loading, reload } = useQuery(() => get<Row[]>("/attendance/outside", { from, to }), [from, to]);
++
++  return (
++    <>
++      <PageHeader title="Outside campus" subtitle={admin ? "Attendance taken away from college, still waiting for a retake or correction" : "Students of your department whose attendance was taken away from college"} />
++      <div className="mb-4 grid grid-cols-2 gap-3 sm:w-fit">
++        <Field label="From"><Input type="date" max={to} value={from} onChange={(e) => e.target.value && setFrom(e.target.value)} /></Field>
++        <Field label="To"><Input type="date" min={from} value={to} onChange={(e) => e.target.value && setTo(e.target.value)} /></Field>
++      </div>
++      {error ? <ErrorState message={error} onRetry={reload} /> : loading && !data ? <PageSkeleton /> : !data?.length ? (
++        <Card><EmptyState title="Everyone was on campus">No attendance from outside in these dates.</EmptyState></Card>
++      ) : (
++        <ul className="grid gap-3 lg:grid-cols-2">
++          {data.map((row) => (
++            <li key={`${row.user_id}-${row.date}`} className="panel rounded-2xl p-4 text-sm">
++              <div className="flex items-start gap-3">
++                <Avatar name={row.name} />
++                <div className="min-w-0 flex-1">
++                  <p className="font-semibold text-navy">{row.name}</p>
++                  <p className="text-xs text-slate-500">{row.code}, {titleCase(row.role)}{row.department ? `, ${row.department}` : ""}</p>
++                </div>
++                <Badge tone="amber">{formatDate(row.date)}</Badge>
++              </div>
++              <ul className="mt-3 space-y-1.5">
++                {row.outside_campus && <li className="flex items-center gap-2"><MapPinOff className="h-4 w-4 shrink-0 text-amber-600" />Check-in {formatTime(row.check_in_at)}, {metres(row.distance_m)}</li>}
++                {row.check_out_outside && <li className="flex items-center gap-2"><MapPinOff className="h-4 w-4 shrink-0 text-amber-600" />Check-out {formatTime(row.check_out_at)}, outside campus</li>}
++              </ul>
++              {row.position?.[0] != null && <a className="mt-2 inline-block font-semibold text-brand-600" target="_blank" rel="noreferrer" href={`https://www.google.com/maps?q=${row.position[0]},${row.position[1]}`}>Open position in Google Maps</a>}
++            </li>
++          ))}
++        </ul>
++      )}
++    </>
++  );
++}
+diff --git a/frontend/src/pages/admin/Attendance.tsx b/frontend/src/pages/admin/Attendance.tsx
+index ddb3c7d..e717abc 100644
+--- a/frontend/src/pages/admin/Attendance.tsx
++++ b/frontend/src/pages/admin/Attendance.tsx
+@@ -164,6 +164,7 @@ export default function AttendanceAdmin() {
+     { accessorKey: "date", header: "Date", cell: (c) => formatDate(c.getValue<string>()) },
+     { accessorKey: "department", header: "Department", cell: (c) => c.getValue() || "—" },
+     { accessorKey: "status", header: "Status", cell: (c) => <span className="inline-flex gap-1"><StatusBadge status={c.row.original.status} />{c.row.original.method === "MANUAL" && <Badge tone="blue">Manual</Badge>}</span> },
++    { id: "where", header: "Where", cell: (c) => c.row.original.outside_campus || c.row.original.check_out_outside ? <Badge tone="amber">Outside</Badge> : c.row.original.location_verified ? <Badge tone="green">On campus</Badge> : "" },
+     { accessorKey: "check_in_at", header: "Login", cell: (c) => formatTime(c.row.original.check_in_at) },
+     { accessorKey: "check_out_at", header: "Logout", cell: (c) => formatTime(c.row.original.check_out_at) },
+     { accessorKey: "worked_minutes", header: "Total", cell: (c) => formatDuration(c.row.original.worked_minutes) },
+@@ -195,9 +196,9 @@ export default function AttendanceAdmin() {
+           <a className={buttonClass({ variant: "outline" })} href={`/api/attendance/reports?${csvParams}`}><Download className="h-4 w-4" />Export CSV</a>
+           <Button onClick={() => setManual(true)}><Plus className="h-4 w-4" />Add attendance</Button>
+         </>} />
+-      <div className="mb-3 flex gap-1 rounded-xl glass p-1 sm:w-fit">
++      <div className="mb-3 flex gap-1 rounded-xl panel p-1 sm:w-fit">
+         {(["records", "rejected"] as const).map((t) => (
+-          <button key={t} aria-pressed={tab === t} onClick={() => setTab(t)} className={`flex-auto whitespace-nowrap rounded-lg px-4 py-2 text-sm font-semibold ${tab === t ? "shine bg-brand-600 text-white" : "text-slate-500 hover:text-navy"}`}>
++          <button key={t} aria-pressed={tab === t} onClick={() => setTab(t)} className={`flex-auto whitespace-nowrap rounded-lg px-4 py-2 text-sm font-semibold ${tab === t ? "bg-brand-600 text-white" : "text-slate-500 hover:text-navy"}`}>
+             {t === "records" ? "Records" : "Rejected attempts"}
+           </button>
+         ))}
+diff --git a/frontend/src/pages/admin/Dashboard.tsx b/frontend/src/pages/admin/Dashboard.tsx
+index 415e402..039444b 100644
+--- a/frontend/src/pages/admin/Dashboard.tsx
++++ b/frontend/src/pages/admin/Dashboard.tsx
+@@ -1,10 +1,10 @@
+ import { motion } from "framer-motion";
+-import { BarChart3, Briefcase, CalendarOff, ClipboardCheck, GraduationCap, MapPin, Radio, UserCog, UserPlus, Users } from "lucide-react";
++import { CalendarOff, ClipboardCheck, MapPinOff, Radio } from "lucide-react";
+ import { Link } from "react-router-dom";
+ import { useState, type ReactElement, type ReactNode } from "react";
+ import { Area, AreaChart, Bar, BarChart, CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+ import { Avatar, Card, EmptyState, ErrorState, PageHeader, PageSkeleton, StatusBadge } from "@/components/ui";
+-import { Ring } from "@/components/ui/widgets";
++import { Figure } from "@/components/ui/widgets";
+ import { get } from "@/lib/api";
+ import type { AttendanceRecord } from "@/lib/types";
+ import { useQuery } from "@/lib/useQuery";
+@@ -25,7 +25,7 @@ interface Data {
+   recent: AttendanceRecord[];
+ }
+ 
+-const INK = "#7257ff";
++const INK = "#2456e6";
+ const axis = { tick: { fontSize: 12, fill: "#64748b" }, axisLine: false, tickLine: false } as const;
+ const tooltip = { formatter: (v: unknown) => `${v}%`, contentStyle: { borderRadius: 12, border: "1px solid #e2e8f0", fontSize: 13 } };
+ const grid = <CartesianGrid stroke="#e9eefa" vertical={false} />;
+@@ -51,59 +51,65 @@ export default function AdminDashboard() {
+   const { data, error, reload } = useQuery(() => get<Data>("/dashboard/admin"), []);
+   const [range, setRange] = useState<"daily" | "weekly" | "monthly">("daily");
+   const leaves = useQuery(() => get<unknown[]>("/leaves", { status: "PENDING" }), []);
++  const away = useQuery(() => get<unknown[]>("/attendance/outside"), []);
+   if (error) return <ErrorState message={error} onRetry={reload} />;
+   if (!data) return <PageSkeleton />;
+   const trend = data[range];
+   const present = ROLES.reduce((sum, [, key]) => sum + data.today[key].present, 0);
+   const total = ROLES.reduce((sum, [, key]) => sum + data.today[key].total, 0);
+ 
+-  const pending = leaves.data?.length ?? 0;
++  const pending = leaves.data?.length || "";
++  const outside = away.data?.length || "";
+ 
+   const ranges = (
+     <div className="flex rounded-[0.7rem] bg-slate-100 p-1">
+       {(["daily", "weekly", "monthly"] as const).map((key) => (
+         <button key={key} onClick={() => setRange(key)} aria-pressed={range === key}
+-          className={`rounded-lg px-3 py-1.5 text-sm font-semibold ${range === key ? "shine text-white" : "text-slate-500"}`}>{titleCase(key)}</button>
++          className={`rounded-lg px-3 py-1.5 text-sm font-semibold ${range === key ? "bg-surface text-navy shadow-sm" : "text-slate-500"}`}>{titleCase(key)}</button>
+       ))}
+     </div>
+   );
+ 
+   return (
+     <>
+-      <PageHeader title="Admin dashboard" subtitle={`Manage people, attendance and analytics${data.is_working_day ? "" : ". Today is not a working day."}`} />
++      <PageHeader title="Dashboard" subtitle={`${formatDate(data.date)}${data.is_working_day ? "" : ", not a working day"}`} />
+ 
+-      <div className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
+-        {([["Total users", total, Users, "text-brand-600 bg-brand-100", "students"], ["Students", data.today.STUDENT.total, GraduationCap, "text-sky-600 bg-sky-500/15", "students"],
+-          ["Faculty", data.today.FACULTY.total, Briefcase, "text-violet-600 bg-violet-500/15", "faculty"], ["Non-teaching", data.today.STAFF.total, UserCog, "text-rose-600 bg-rose-500/15", "staff"]] as const).map(([label, value, Icon, tone, to]) => (
+-          <Link key={label} to={`/admin/${label === "Total users" ? "users" : to}`} className="glass lift flex items-center gap-3 rounded-2xl p-3 sm:p-4">
+-            <span className={`grid h-11 w-11 shrink-0 place-items-center rounded-xl ${tone}`}><Icon className="h-5 w-5" aria-hidden /></span>
+-            <span className="min-w-0"><span className="block truncate text-sm text-slate-500">{label}</span><span className="block font-display text-2xl font-bold tabular-nums text-navy">{value}</span></span>
++      <motion.section aria-label="Today" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} className="grid overflow-hidden rounded-3xl bg-surface shadow-float lg:grid-cols-[18rem_1fr_14rem]">
++        <div className="bg-brand-700 p-6 text-white">
++          <p className="text-brand-100">Present today</p>
++          <p className="mt-2 font-display text-6xl font-bold leading-none tabular-nums">{present}<span className="text-2xl text-brand-200"> / {total}</span></p>
++          <p className="mt-3 text-sm text-brand-100">members have checked in</p>
++        </div>
++        <ul className="space-y-4 p-6">
++          {ROLES.map(([label, key]) => {
++            const role = data.today[key];
++            return (
++              <li key={key}>
++                <div className="mb-1.5 flex items-baseline justify-between gap-3 text-sm">
++                  <span className="font-semibold text-navy">{label}</span>
++                  <span className="tabular-nums text-slate-500"><b className="text-navy">{role.present}</b> present, {role.absent_or_pending} not in</span>
++                </div>
++                <div className="h-2.5 overflow-hidden rounded-full bg-brand-50" aria-hidden>
++                  <motion.div className="h-full rounded-full bg-brand-600" initial={{ width: 0 }} animate={{ width: `${role.total ? (role.present / role.total) * 100 : 0}%` }} transition={{ duration: 0.8, ease: "easeOut" }} />
++                </div>
++              </li>
++            );
++          })}
++        </ul>
++        <dl className="grid grid-cols-2 gap-4 border-t border-slate-100 p-6 lg:grid-cols-1 lg:border-l lg:border-t-0">
++          <Figure label="This month" value={percent(data.overall_rate)} note="average attendance" />
++          <Figure label="Late today" value={data.late_today} dot="bg-marigold" />
++        </dl>
++      </motion.section>
++
++      <nav aria-label="Shortcuts" className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
++        {([["attendance?manual=1", "Add attendance", ClipboardCheck, ""], ["leaves", "Leave requests", CalendarOff, pending], ["outside", "Outside campus today", MapPinOff, outside], ["live", "Live location", Radio, ""]] as const).map(([to, label, Icon, count]) => (
++          <Link key={to} to={`/admin/${to}`} className="panel flex items-center gap-3 rounded-2xl px-4 py-3 text-sm font-semibold text-navy hover:border-brand-500">
++            <Icon className="h-5 w-5 shrink-0 text-brand-600" aria-hidden /><span className="min-w-0 flex-1">{label}</span>
++            {count ? <span className="rounded-full bg-marigold px-2 py-0.5 text-xs font-bold text-ink">{count}</span> : null}
+           </Link>
+         ))}
+-      </div>
+-
+-      <div className="mt-4 grid gap-4 lg:grid-cols-3">
+-        <motion.section initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} className="glass rounded-2xl p-5 sm:p-6 lg:col-span-2">
+-          <h2 className="text-lg font-bold text-navy">Today's attendance</h2>
+-          <div className="mt-4 flex flex-col items-center gap-6 sm:flex-row">
+-            <Ring value={total ? Math.round((present / total) * 100) : null} label="present" size={160} />
+-            <dl className="w-full flex-1 divide-y divide-slate-100 text-sm">
+-              {([["Present", present, "bg-emerald-500"], ["Absent or not yet in", ROLES.reduce((sum, [, key]) => sum + data.today[key].absent_or_pending, 0), "bg-rose-500"], ["Late", data.late_today, "bg-marigold"], ["Total", total, "bg-brand-500"]] as const).map(([label, value, dot]) => (
+-                <div key={label} className="flex items-center gap-2.5 py-2.5"><span className={`h-2.5 w-2.5 rounded-full ${dot}`} /><dt className="text-slate-600">{label}</dt><dd className="ml-auto font-display text-lg font-bold tabular-nums text-navy">{value}</dd></div>
+-              ))}
+-            </dl>
+-          </div>
+-          <p className="mt-3 text-sm text-slate-500">This month's average: <b className="text-navy">{percent(data.overall_rate)}</b></p>
+-        </motion.section>
+-        <Card>
+-          <h2 className="mb-3 text-lg font-bold text-navy">Quick actions</h2>
+-          <div className="space-y-2">
+-            {([["students", "Add a student", UserPlus], ["attendance?manual=1", "Add attendance", ClipboardCheck], ["leaves", pending ? `Review leave (${pending} waiting)` : "Review leave", CalendarOff], ["live", "Live location", Radio], ["reports", "View reports", BarChart3], ["location", "Location settings", MapPin]] as const).map(([to, label, Icon]) => (
+-              <Link key={to} to={`/admin/${to}`} className="lift flex items-center gap-3 rounded-xl border border-white/60 bg-brand-50 px-3.5 py-3 text-sm font-semibold text-navy shadow-sm hover:bg-brand-100 dark:border-white/10"><Icon className="h-[18px] w-[18px] text-brand-600" />{label}</Link>
+-            ))}
+-          </div>
+-        </Card>
+-      </div>
++      </nav>
+ 
+       <div className="mt-4 grid gap-4 xl:grid-cols-5">
+         <Chart className="xl:col-span-3" title="Attendance trend" note="Share of expected members who attended" data={trend} action={ranges}>
+diff --git a/frontend/src/pages/admin/Leaves.tsx b/frontend/src/pages/admin/Leaves.tsx
+index 1d4c200..db97607 100644
+--- a/frontend/src/pages/admin/Leaves.tsx
++++ b/frontend/src/pages/admin/Leaves.tsx
+@@ -32,9 +32,9 @@ export default function LeaveRequests() {
+   return (
+     <>
+       <PageHeader title="Leave requests" subtitle="The member gets an email with your decision" />
+-      <div className="glass mb-4 flex gap-1 overflow-x-auto rounded-xl p-1 sm:w-fit">
++      <div className="panel mb-4 flex gap-1 overflow-x-auto rounded-xl p-1 sm:w-fit">
+         {[["PENDING", "Waiting"], ["APPROVED", "Approved"], ["REJECTED", "Rejected"], ["", "All"]].map(([key, label]) => (
+-          <button key={key} aria-pressed={status === key} onClick={() => setStatus(key)} className={`flex-auto whitespace-nowrap rounded-lg px-4 py-2 text-sm font-semibold ${status === key ? "shine text-white" : "text-slate-500"}`}>{label}</button>
++          <button key={key} aria-pressed={status === key} onClick={() => setStatus(key)} className={`flex-auto whitespace-nowrap rounded-lg px-4 py-2 text-sm font-semibold ${status === key ? "bg-brand-600 text-white" : "text-slate-500"}`}>{label}</button>
+         ))}
+       </div>
+       {error ? <ErrorState message={error} onRetry={reload} /> : loading && !data ? <PageSkeleton /> : !data?.length ? (
+@@ -42,7 +42,7 @@ export default function LeaveRequests() {
+       ) : (
+         <ul className="grid gap-3 lg:grid-cols-2">
+           {data.map((leave) => (
+-            <li key={leave.id} className="glass rounded-2xl p-4">
++            <li key={leave.id} className="panel rounded-2xl p-4">
+               <div className="flex items-start gap-3">
+                 <Avatar name={leave.name ?? "?"} />
+                 <div className="min-w-0 flex-1">
+diff --git a/frontend/src/pages/admin/Location.tsx b/frontend/src/pages/admin/Location.tsx
+index c47b63e..d789a25 100644
+--- a/frontend/src/pages/admin/Location.tsx
++++ b/frontend/src/pages/admin/Location.tsx
+@@ -1,55 +1,12 @@
+-import L from "leaflet";
+-import markerIcon2x from "leaflet/dist/images/marker-icon-2x.png";
+-import markerIcon from "leaflet/dist/images/marker-icon.png";
+-import markerShadow from "leaflet/dist/images/marker-shadow.png";
+ import { LocateFixed, Save } from "lucide-react";
+-import { useEffect, useRef, useState } from "react";
++import { useCallback, useEffect, useMemo, useState } from "react";
+ import { toast } from "sonner";
++import { MapView } from "@/components/MapView";
+ import { Button, Card, ErrorState, Field, Input, PageHeader, PageSkeleton } from "@/components/ui";
+ import { api, errorMessage, get } from "@/lib/api";
+ import type { CampusLocation } from "@/lib/types";
+ import { useQuery } from "@/lib/useQuery";
+ 
+-const icon = L.icon({ iconUrl: markerIcon, iconRetinaUrl: markerIcon2x, shadowUrl: markerShadow, iconSize: [25, 41], iconAnchor: [12, 41] });
+-const INDIA: [number, number] = [20.5937, 78.9629];
+-
+-function GeofenceMap({ position, radius, enabled, onMove }: { position: [number, number] | null; radius: number; enabled: boolean; onMove: (lat: number, lon: number) => void }) {
+-  const holder = useRef<HTMLDivElement>(null);
+-  const map = useRef<L.Map | null>(null);
+-  const marker = useRef<L.Marker | null>(null);
+-  const circle = useRef<L.Circle | null>(null);
+-  const move = useRef(onMove);
+-  move.current = onMove;
+-
+-  useEffect(() => {
+-    const instance = L.map(holder.current!).setView(position ?? INDIA, position ? 16 : 4);
+-    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "&copy; OpenStreetMap contributors" }).addTo(instance);
+-    instance.on("click", (e) => move.current(e.latlng.lat, e.latlng.lng));
+-    map.current = instance;
+-    return () => {
+-      instance.remove();
+-      map.current = marker.current = circle.current = null;
+-    };
+-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+-
+-  const lat = position?.[0];
+-  const lon = position?.[1];
+-  useEffect(() => {
+-    if (!map.current || lat == null || lon == null) return;
+-    const point = L.latLng(lat, lon);
+-    if (!marker.current) {
+-      marker.current = L.marker(point, { draggable: true, icon, title: "College location" }).addTo(map.current);
+-      marker.current.on("dragend", () => { const p = marker.current!.getLatLng(); move.current(p.lat, p.lng); });
+-      circle.current = L.circle(point, { radius }).addTo(map.current);
+-    }
+-    marker.current.setLatLng(point);
+-    circle.current!.setLatLng(point).setRadius(radius).setStyle({ color: enabled ? "#5b3df5" : "#94a3b8", fillOpacity: 0.12, dashArray: enabled ? undefined : "6 6" });
+-    if (!map.current.getBounds().contains(point)) map.current.setView(point, 16);
+-  }, [lat, lon, radius, enabled]);
+-
+-  return <div ref={holder} className="h-[22rem] w-full rounded-2xl lg:h-full lg:min-h-[32rem]" aria-label="Map of the permitted attendance area" />;
+-}
+-
+ export default function LocationPage() {
+   const loaded = useQuery(() => get<CampusLocation>("/location"), []);
+   const [form, setForm] = useState<{ name: string; address: string; latitude: string; longitude: string; radius_m: number; is_enabled: boolean }>();
+@@ -60,6 +17,15 @@ export default function LocationPage() {
+     if (d) setForm({ name: d.name, address: d.address, latitude: d.latitude?.toString() ?? "", longitude: d.longitude?.toString() ?? "", radius_m: d.radius_m, is_enabled: d.is_enabled });
+   }, [loaded.data]);
+ 
++  const lat = form && form.latitude.trim() !== "" ? Number(form.latitude) : NaN;
++  const lon = form && form.longitude.trim() !== "" ? Number(form.longitude) : NaN;
++  const radius = form?.radius_m ?? 0;
++  const dashed = !form?.is_enabled;
++  const chosen = Math.abs(lat) <= 90 && Math.abs(lon) <= 180;
++  const circle = useMemo(() => (chosen ? { latitude: lat, longitude: lon, radius, dashed } : null), [chosen, lat, lon, radius, dashed]);
++  const spots = useMemo(() => (chosen ? [{ latitude: lat, longitude: lon, label: "College location" }] : []), [chosen, lat, lon]);
++  const place = useCallback((latitude: number, longitude: number) => setForm((f) => f && { ...f, latitude: latitude.toFixed(6), longitude: longitude.toFixed(6) }), []);
++
+   if (loaded.error) return <ErrorState message={loaded.error} onRetry={loaded.reload} />;
+   if (!form) return <PageSkeleton />;
+ 
+@@ -67,7 +33,6 @@ export default function LocationPage() {
+   const longitude = Number(form.longitude);
+   const valid = form.latitude.trim() !== "" && form.longitude.trim() !== "" && Math.abs(latitude) <= 90 && Math.abs(longitude) <= 180;
+   const set = (patch: Partial<typeof form>) => setForm({ ...form, ...patch });
+-  const place = (lat: number, lon: number) => setForm((f) => f && { ...f, latitude: lat.toFixed(6), longitude: lon.toFixed(6) });
+ 
+   const locate = () =>
+     navigator.geolocation?.getCurrentPosition(
+@@ -111,7 +76,7 @@ export default function LocationPage() {
+           {!form.is_enabled && <p className="text-xs font-medium text-amber-700">Anyone can mark attendance from anywhere while this is off.</p>}
+           <Button className="w-full" loading={busy} disabled={!valid || form.radius_m < 20 || form.radius_m > 5000} onClick={save}><Save className="h-4 w-4" />Save location</Button>
+         </Card>
+-        <Card className="p-2"><GeofenceMap position={valid ? [latitude, longitude] : null} radius={form.radius_m} enabled={form.is_enabled} onMove={place} /></Card>
++        <Card className="p-2 sm:p-2"><MapView circle={circle} spots={spots} onPick={place} className="h-[22rem] lg:h-[34rem]" /></Card>
+       </div>
+     </>
+   );
+diff --git a/frontend/src/pages/admin/Reports.tsx b/frontend/src/pages/admin/Reports.tsx
+index c653861..34c7296 100644
+--- a/frontend/src/pages/admin/Reports.tsx
++++ b/frontend/src/pages/admin/Reports.tsx
+@@ -49,7 +49,7 @@ export default function Reports() {
+         <div className="mb-4 flex gap-1 overflow-x-auto rounded-xl bg-slate-100 p-1" role="group" aria-label="Report type">
+           {Object.entries(TYPES).map(([key, label]) => (
+             <button key={key} type="button" aria-pressed={form.type === key} onClick={() => set({ type: key })}
+-              className={`whitespace-nowrap rounded-lg px-3.5 py-2 text-sm font-semibold transition ${form.type === key ? "shine text-white" : "text-slate-500 hover:text-navy"}`}>{label}</button>
++              className={`whitespace-nowrap rounded-lg px-3.5 py-2 text-sm font-semibold transition ${form.type === key ? "bg-brand-600 text-white" : "text-slate-500 hover:text-navy"}`}>{label}</button>
+           ))}
+         </div>
+         <div className="mb-3 flex flex-wrap gap-2">
+diff --git a/frontend/src/pages/admin/Settings.tsx b/frontend/src/pages/admin/Settings.tsx
+index 14a6f1d..7962e82 100644
+--- a/frontend/src/pages/admin/Settings.tsx
++++ b/frontend/src/pages/admin/Settings.tsx
+@@ -11,7 +11,7 @@ import { formatDate } from "@/lib/utils";
+ 
+ interface Policy {
+   opens_at: string; late_after: string; closes_at: string; weekly_off: number[]; max_gps_accuracy_m: number;
+-  similarity_threshold: number | null; face_retention_days: number; attempt_retention_days: number; track_employee_location: boolean;
++  similarity_threshold: number | null; face_retention_days: number; attempt_retention_days: number; track_employee_location: boolean; allow_outside_campus: boolean;
+ }
+ 
+ export const policySchema = z
+@@ -23,6 +23,7 @@ export const policySchema = z
+     face_retention_days: z.coerce.number().int().min(0).max(3650),
+     attempt_retention_days: z.coerce.number().int().min(30, "30 days or more").max(3650),
+     track_employee_location: z.boolean().default(true),
++    allow_outside_campus: z.boolean().default(true),
+   })
+   .refine((v) => v.opens_at <= v.late_after && v.late_after <= v.closes_at, { path: ["late_after"], message: "Must fall between opening and closing" });
+ 
+@@ -63,6 +64,10 @@ function PolicyForm({ policy }: { policy: Policy }) {
+         <div />
+         <Field label="Delete face data after (days inactive)" error={errors.face_retention_days?.message}><Input type="number" {...form.register("face_retention_days")} /></Field>
+         <Field label="Keep attempt logs (days)" error={errors.attempt_retention_days?.message}><Input type="number" {...form.register("attempt_retention_days")} /></Field>
++        <label className="flex items-center gap-3 text-sm font-semibold sm:col-span-3">
++          <input type="checkbox" role="switch" {...form.register("allow_outside_campus")} />
++          Accept attendance from outside campus, flagged for review with a retake option
++        </label>
+         <label className="flex items-center gap-3 text-sm font-semibold sm:col-span-3">
+           <input type="checkbox" role="switch" {...form.register("track_employee_location")} />
+           Track faculty and staff location between login and logout (with their consent)
+diff --git a/frontend/src/pages/portal/Dashboard.tsx b/frontend/src/pages/portal/Dashboard.tsx
+index d280cb1..983c78e 100644
+--- a/frontend/src/pages/portal/Dashboard.tsx
++++ b/frontend/src/pages/portal/Dashboard.tsx
+@@ -1,13 +1,14 @@
+ import { motion } from "framer-motion";
+-import { CalendarDays, CheckCircle2, MapPin, ScanFace } from "lucide-react";
++import { CheckCircle2, ScanFace } from "lucide-react";
+ import { Link } from "react-router-dom";
++import { RetakeNotice } from "@/components/outside";
+ import { buttonClass, Card, EmptyState, ErrorState, PageSkeleton, StatusBadge } from "@/components/ui";
+-import { CalendarGrid, DayWindow, Ring } from "@/components/ui/widgets";
++import { CalendarGrid, DayWindow, Figure, Ring } from "@/components/ui/widgets";
+ import { get } from "@/lib/api";
+ import { useAuth } from "@/lib/auth";
+ import type { AttendanceRecord, DayEntry, History, Summary } from "@/lib/types";
+ import { useQuery } from "@/lib/useQuery";
+-import { cn, formatDate, formatDuration, formatTime, percent, firstName } from "@/lib/utils";
++import { cn, firstName, formatDate, formatDuration, formatTime, percent } from "@/lib/utils";
+ 
+ interface Data {
+   today: DayEntry;
+@@ -34,78 +35,68 @@ export default function PortalDashboard() {
+   const canMark = data.today.status === "PENDING";
+ 
+   const leaving = Boolean(marked?.check_in_at && !marked.check_out_at);
+-  const week = data.month.days.filter((d) => d.date <= data.today.date).slice(-7);
+-  const longest = Math.max(480, ...week.map((d) => d.record?.worked_minutes ?? 0));
++  const day = new Date(`${data.today.date}T00:00:00Z`);
++  const part = (options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat("en-IN", { ...options, timeZone: "UTC" }).format(day);
++  const headline = marked?.check_out_at ? "You're done for today"
++    : marked?.check_in_at ? "You're checked in"
++    : data.today.status === "LEAVE" ? "You're on leave"
++    : canMark ? "Check in for today"
++    : data.today.status === "HOLIDAY" ? `Holiday: ${data.today.holiday}`
++    : data.today.status === "WEEKEND" ? "Weekly off"
++    : "No check-in recorded";
+ 
+   return (
+     <>
+-      <div className="mb-4 flex flex-wrap items-end justify-between gap-2">
+-        <div>
+-          <h1 className="text-[1.75rem] font-bold leading-tight text-navy sm:text-4xl">{greeting}, {firstName(user!.name)}</h1>
+-          <p className="mt-1 text-slate-500">{user!.department ?? (student ? "Student" : "Staff")}</p>
+-        </div>
+-        <p className="glass flex items-center gap-2 rounded-xl px-3 py-2 text-sm font-semibold text-navy"><CalendarDays className="h-4 w-4 text-brand-600" />{formatDate(data.today.date)}</p>
++      <div className="mb-5">
++        <h1 className="text-[1.75rem] font-bold leading-tight text-navy sm:text-4xl">{greeting}, {firstName(user!.name)}</h1>
++        {user!.department && <p className="mt-1 text-slate-500">{user!.department}</p>}
+       </div>
+ 
+-      <motion.section aria-label="Today" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }}
+-        className={cn("glass relative overflow-hidden rounded-3xl p-5 sm:p-6", marked?.check_in_at && "!bg-emerald-500/15")}>
+-        <div className="flex flex-col gap-5 lg:flex-row lg:items-center">
+-          <div className="flex flex-1 items-center gap-4">
+-            <span className={cn("grid h-16 w-16 shrink-0 place-items-center rounded-2xl text-white", marked?.check_in_at ? "bg-emerald-500 shadow-lg shadow-emerald-500/40" : "shine")}>
+-              {marked?.check_in_at ? <CheckCircle2 className="h-9 w-9" /> : <ScanFace className="h-9 w-9" />}
+-            </span>
++      <div className="grid gap-4 lg:grid-cols-5">
++        <motion.section aria-label="Today" className="overflow-hidden rounded-3xl bg-surface shadow-float lg:col-span-3" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }}>
++          <div className="flex items-center gap-4 bg-brand-700 p-5 text-white sm:p-6">
++            <div className="grid h-20 w-[4.5rem] shrink-0 place-content-center rounded-2xl bg-white text-center text-ink">
++              <span className="font-display text-4xl font-bold leading-none">{day.getUTCDate()}</span>
++              <span className="text-xs font-semibold text-slate-500">{part({ month: "short" })}</span>
++            </div>
+             <div className="min-w-0">
+-              <h2 className="text-xl font-bold text-navy sm:text-2xl">
+-                {marked?.check_out_at ? "You're done for today" : marked?.check_in_at ? "Attendance marked today"
+-                  : canMark ? "Check in for today" : data.today.status === "HOLIDAY" ? `Holiday: ${data.today.holiday}`
+-                  : data.today.status === "WEEKEND" ? "Weekly off" : data.today.status === "LEAVE" ? "You're on leave" : "No check-in recorded"}
+-              </h2>
+-              {marked?.check_in_at ? (
+-                <p className="mt-1 text-sm text-slate-600">In <b>{formatTime(marked.check_in_at)}</b>{marked.check_out_at && <>, out <b>{formatTime(marked.check_out_at)}</b>, total <b>{formatDuration(marked.worked_minutes)}</b></>}</p>
+-              ) : <div className="mt-1"><StatusBadge status={data.today.status} /></div>}
+-              {marked?.distance_m != null && <p className="mt-0.5 flex items-center gap-1 text-sm text-slate-500"><MapPin className="h-3.5 w-3.5 text-brand-600" />Within college radius ({Math.round(marked.distance_m)} m)</p>}
++              <p className="text-sm text-brand-100">{part({ weekday: "long" })}</p>
++              <h2 className="text-2xl font-bold leading-tight">{headline}</h2>
++              {marked?.check_in_at && <p className="mt-0.5 flex items-center gap-1.5 text-brand-100"><CheckCircle2 className="h-4 w-4 text-emerald-300" />in {formatTime(marked.check_in_at)}{marked.check_out_at && `, out ${formatTime(marked.check_out_at)} (${formatDuration(marked.worked_minutes)})`}</p>}
+             </div>
+           </div>
+-          <div className="space-y-4 lg:w-96">
++          <div className="space-y-5 p-5 sm:p-6">
+             <DayWindow opens={data.hours.opens_at} late={data.hours.late_after} closes={data.hours.closes_at} />
+-            {(canMark || leaving) && (
++            {(!marked && canMark) || leaving ? (
+               <Link to={`${base}/attendance`} className={cn(buttonClass({ size: "lg" }), "w-full")}><ScanFace className="h-6 w-6" />{leaving ? "Check out" : "Mark attendance"}</Link>
++            ) : (
++              <div className="flex items-center justify-between text-sm text-slate-500">Status today<StatusBadge status={data.today.status} /></div>
+             )}
++            {marked && <RetakeNotice record={marked} base={base} />}
+           </div>
+-        </div>
+-      </motion.section>
++        </motion.section>
+ 
+-      <div className="mt-4 grid gap-4 lg:grid-cols-2">
+-        <Card>
+-          <h2 className="text-lg font-bold text-navy">My attendance this month</h2>
+-          <div className="mt-4 flex items-center gap-5">
++        <Card className="lg:col-span-2">
++          <h2 className="text-lg font-bold text-navy">This month</h2>
++          <div className="my-4 flex items-center gap-5">
+             <Ring value={month.percentage} label="attendance" size={132} />
+-            <dl className="flex-1 divide-y divide-slate-100 text-sm">
+-              {([["Present", month.present_days], ["Absent", month.absent_days], ["Late", month.late_days], ["On leave", month.leave_days ?? 0], ["Working days", month.working_days]] as const).map(([label, value]) => (
+-                <div key={label} className="flex justify-between py-1.5"><dt className="text-slate-500">{label}</dt><dd className="font-bold tabular-nums text-navy">{value}</dd></div>
+-              ))}
++            <dl className="text-sm">
++              <dt className="text-slate-500">All year</dt>
++              <dd className="mb-3 font-display text-2xl font-bold text-navy">{percent(data.overall.percentage)}</dd>
++              <dt className="text-slate-500">Last check-in</dt>
++              <dd className="font-semibold text-navy">{data.last_check_in ? `${formatDate(data.last_check_in)}, ${formatTime(data.last_check_in)}` : "None yet"}</dd>
+             </dl>
+           </div>
+-          <p className="mt-3 text-sm text-slate-500">All year: <b className="text-navy">{percent(data.overall.percentage)}</b></p>
+-        </Card>
+-        <Card>
+-          <h2 className="text-lg font-bold text-navy">Last seven days</h2>
+-          <p className="text-sm text-slate-500">Bar height shows hours between login and logout</p>
+-          <ul className="mt-4 flex h-40 items-end gap-2">
+-            {week.map((d) => {
+-              const minutes = d.record?.worked_minutes ?? 0;
+-              const came = d.status === "PRESENT" || d.status === "LATE";
+-              return (
+-                <li key={d.date} className="flex h-full flex-1 flex-col items-center justify-end gap-1.5" title={`${formatDate(d.date)}: ${d.status.toLowerCase()}${minutes ? `, ${formatDuration(minutes)}` : ""}`}>
+-                  <span className={cn("w-full max-w-9 rounded-t-lg rounded-b-sm", came ? (d.status === "LATE" ? "bg-marigold" : "bg-emerald-500") : d.status === "ABSENT" ? "bg-rose-500" : "bg-slate-200")}
+-                    style={{ height: `${minutes ? Math.max(12, (minutes / longest) * 100) : came ? 28 : 7}%` }} />
+-                  <span className="text-[11px] text-slate-500">{Number(d.date.slice(8))}</span>
+-                  <span className="sr-only">{d.status}{minutes ? `, ${formatDuration(minutes)}` : ""}</span>
+-                </li>
+-              );
+-            })}
+-          </ul>
++          <dl className="grid grid-cols-4 gap-2 border-t border-slate-100 pt-4 [&_dd]:text-2xl [&_dt]:text-xs">
++            <Figure label="Working" value={month.working_days} />
++            <Figure label="Present" value={month.present_days} />
++            <Figure label="Absent" value={month.absent_days} />
++            <Figure label="Late" value={month.late_days} />
++          </dl>
+         </Card>
++      </div>
++
++      <div className="mt-4 grid gap-4 lg:grid-cols-2">
+         <Card>
+           <div className="mb-3 flex items-center justify-between"><h2 className="text-lg font-bold text-navy">Register</h2><Link to={`${base}/calendar`} className="text-sm font-semibold text-brand-600">Open calendar</Link></div>
+           <CalendarGrid days={data.month.days} />
+diff --git a/frontend/src/pages/portal/History.tsx b/frontend/src/pages/portal/History.tsx
+index d783886..40e8b9c 100644
+--- a/frontend/src/pages/portal/History.tsx
++++ b/frontend/src/pages/portal/History.tsx
+@@ -1,7 +1,7 @@
+ import type { ColumnDef } from "@tanstack/react-table";
+ import { Download, Printer } from "lucide-react";
+ import { useMemo, useState } from "react";
+-import { Button, buttonClass, ErrorState, PageHeader, StatusBadge } from "@/components/ui";
++import { Badge, Button, buttonClass, ErrorState, PageHeader, StatusBadge } from "@/components/ui";
+ import { DataTable } from "@/components/ui/DataTable";
+ import { MonthPicker } from "@/components/ui/widgets";
+ import { get } from "@/lib/api";
+@@ -49,7 +49,7 @@ export default function HistoryPage() {
+                     {d.record?.distance_m != null && `, ${Math.round(d.record.distance_m)} m away`}
+                   </p>
+                 </div>
+-                <StatusBadge status={d.status} />
++                <div className="flex shrink-0 flex-col items-end gap-1"><StatusBadge status={d.status} />{(d.record?.outside_campus || d.record?.check_out_outside) && <Badge tone="amber">Outside campus</Badge>}</div>
+               </div>
+             )} />
+         </>
+diff --git a/frontend/src/pages/portal/MarkAttendance.tsx b/frontend/src/pages/portal/MarkAttendance.tsx
+index af04182..6c684b4 100644
+--- a/frontend/src/pages/portal/MarkAttendance.tsx
++++ b/frontend/src/pages/portal/MarkAttendance.tsx
+@@ -1,7 +1,8 @@
+ import { AnimatePresence, motion } from "framer-motion";
+ import { Camera, Check, CircleAlert, Loader2, MapPin, ScanFace, ShieldCheck, X } from "lucide-react";
+ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+-import { Link } from "react-router-dom";
++import { Link, useSearchParams } from "react-router-dom";
++import { RetakeNotice } from "@/components/outside";
+ import { CameraView, useFaceGuide } from "@/components/FaceCamera";
+ import { Badge, Button, buttonClass, Card, ErrorState, PageHeader, PageSkeleton, StatusBadge } from "@/components/ui";
+ import { DayWindow } from "@/components/ui/widgets";
+@@ -15,7 +16,7 @@ import { cn, formatDuration, formatTime, firstName } from "@/lib/utils";
+ import { TRACKING_EVENT } from "@/components/DutyTracker";
+ 
+ interface Today { status: Status; record: AttendanceRecord | null; opens_at: string; late_after: string; closes_at: string }
+-interface Geo { ok: boolean; code: string; message: string; distance_m: number | null }
++interface Geo { ok: boolean; allowed: boolean; code: string; message: string; distance_m: number | null }
+ type Phase = "intro" | "live" | "sending" | "success" | "failed";
+ 
+ const TIPS: Record<string, string> = {
+@@ -29,10 +30,10 @@ const TIPS: Record<string, string> = {
+   FACE_NOT_ENROLLED: "Visit the administrator to enrol your face.",
+ };
+ 
+-function Chip({ state, icon: Icon, label, detail }: { state: "wait" | "ok" | "bad"; icon: typeof MapPin; label: string; detail: string }) {
++function Chip({ state, icon: Icon, label, detail }: { state: "wait" | "ok" | "bad" | "warn"; icon: typeof MapPin; label: string; detail: string }) {
+   return (
+-    <div className={cn("flex items-center gap-3 rounded-2xl border p-3", state === "ok" ? "border-emerald-200 bg-emerald-50" : state === "bad" ? "border-rose-200 bg-rose-50" : "border-slate-200 bg-surface")}>
+-      <span className={cn("grid h-9 w-9 shrink-0 place-items-center rounded-full", state === "ok" ? "bg-emerald-500 text-white" : state === "bad" ? "bg-rose-500 text-white" : "bg-slate-100 text-slate-500")}>
++    <div className={cn("flex items-center gap-3 rounded-2xl border p-3", state === "ok" ? "border-emerald-200 bg-emerald-50" : state === "bad" ? "border-rose-200 bg-rose-50" : state === "warn" ? "border-amber-200 bg-amber-50" : "border-slate-200 bg-surface")}>
++      <span className={cn("grid h-9 w-9 shrink-0 place-items-center rounded-full", state === "ok" ? "bg-emerald-500 text-white" : state === "bad" ? "bg-rose-500 text-white" : state === "warn" ? "bg-marigold text-ink" : "bg-slate-100 text-slate-500")}>
+         {state === "ok" ? <Check className="h-4 w-4" /> : state === "bad" ? <X className="h-4 w-4" /> : <Icon className="h-4 w-4" />}
+       </span>
+       <div className="min-w-0">
+@@ -66,11 +67,14 @@ function Result({ success, title, children }: { success: boolean; title: string;
+ 
+ export default function MarkAttendance() {
+   const { user } = useAuth();
+-  const home = `/${user!.role.toLowerCase()}/dashboard`;
++  const base = `/${user!.role.toLowerCase()}`;
++  const home = `${base}/dashboard`;
+   const first = firstName(user!.name);
+   const today = useQuery(() => get<Today>("/attendance/today"), []);
+   const campus = useQuery(() => get<CampusLocation>("/location"), []);
+   const camera = useCamera();
++  const [params, setParams] = useSearchParams();
++  const retake = params.get("retake");
+   const location = useLocationFix();
+ 
+   const [phase, setPhase] = useState<Phase>("intro");
+@@ -80,6 +84,8 @@ export default function MarkAttendance() {
+   const [frozen, setFrozen] = useState("");
+   const sending = useRef(false);
+ 
++  useEffect(() => { if (retake) setPhase("intro"); }, [retake]);
++
+   const needsLocation = campus.data?.is_enabled !== false;
+   const fix = location.fix;
+ 
+@@ -109,8 +115,12 @@ export default function MarkAttendance() {
+   const locationReady = !needsLocation || Boolean(geo && (geo.ok || geo.code !== "GPS_ACCURACY"));
+   const locationBlocked = needsLocation && Boolean(location.error && !fix);
+ 
+-  // Checked in but not out: the same camera flow closes the day.
+-  const leaving = Boolean(today.data?.record?.check_in_at && !today.data.record.check_out_at);
++  // Checked in but not out: the same camera flow closes the day. A retake repeats a flagged step.
++  const current = today.data?.record;
++  const retakingIn = retake === "in" && Boolean(current?.can_retake_check_in);
++  const retakingOut = retake === "out" && Boolean(current?.can_retake_check_out);
++  const leaving = retakingOut || (!retakingIn && Boolean(current?.check_in_at && !current.check_out_at));
++  const flagged = needsLocation && Boolean(geo && !geo.ok && geo.allowed);
+ 
+   const submit = useCallback(async () => {
+     if (sending.current) return;
+@@ -129,6 +139,8 @@ export default function MarkAttendance() {
+     try {
+       const { data } = await api.post<AttendanceRecord>(leaving ? "/attendance/checkout" : "/attendance/mark", form);
+       setRecord(data);
++      setParams({}, { replace: true });
++      void today.reload();
+       setPhase("success");
+       window.dispatchEvent(new Event(TRACKING_EVENT));
+       navigator.vibrate?.([60, 40, 90]);
+@@ -146,25 +158,27 @@ export default function MarkAttendance() {
+       camera.stop();
+       location.stop();
+     }
+-  }, [camera, location, today, leaving]);
++  }, [camera, location, today, leaving, setParams]);
+ 
+   // A face held steady is remembered until location is also ready.
+   const [faceSteady, setFaceSteady] = useState(false);
+   const guide = useFaceGuide(camera.videoRef, phase === "live" && camera.ready && !faceSteady, "front", () => setFaceSteady(true));
+   useEffect(() => {
+-    if (phase === "live" && faceSteady && locationReady) void submit();
+-  }, [phase, faceSteady, locationReady, submit]);
++    // Off-campus is never sent automatically: the person confirms it with the button.
++    if (phase === "live" && faceSteady && locationReady && !flagged) void submit();
++  }, [phase, faceSteady, locationReady, flagged, submit]);
+   useEffect(() => { if (phase !== "live") setFaceSteady(false); }, [phase]);
+ 
+-  if (today.loading && !today.data) return <PageSkeleton />;
++  if (today.loading && !today.data && phase === "intro") return <PageSkeleton />;
+   if (today.error) return <ErrorState message={today.error} onRetry={today.reload} />;
+ 
+   const done = today.data?.record;
+-  if (done && !leaving && phase === "intro") {
++  if (done && !leaving && !retakingIn && phase === "intro") {
+     return (
+       <Result success title={done.check_out_at ? "You're done for today" : "Attendance recorded"}>
+         <p className="mt-2 text-slate-500">{done.check_in_at ? <>In <b className="text-slate-800">{formatTime(done.check_in_at)}</b></> : "No login time"}{done.check_out_at && <>, out <b className="text-slate-800">{formatTime(done.check_out_at)}</b>, total <b className="text-slate-800">{formatDuration(done.worked_minutes)}</b></>}</p>
+         <div className="mt-3"><StatusBadge status={done.status} /></div>
++        <div className="mt-4"><RetakeNotice record={done} base={base} /></div>
+         <Link to={home} className={cn(buttonClass({ size: "lg" }), "mt-6 w-full")}>Back to dashboard</Link>
+       </Result>
+     );
+@@ -181,7 +195,7 @@ export default function MarkAttendance() {
+ 
+   return (
+     <>
+-      <PageHeader title={leaving || record?.check_out_at ? "Check out" : "Mark attendance"} subtitle={leaving && phase === "intro" ? `You checked in at ${formatTime(done!.check_in_at)}` : undefined} />
++      <PageHeader title={(phase === "success" ? record?.check_out_at : leaving) ? "Check out" : "Mark attendance"} subtitle={leaving && !retakingOut && phase === "intro" ? `You checked in at ${formatTime(done!.check_in_at)}` : undefined} />
+       <AnimatePresence mode="wait">
+         {phase === "intro" && (
+           <motion.div key="intro" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
+@@ -196,9 +210,10 @@ export default function MarkAttendance() {
+               <p className="mt-1.5 text-slate-500">Hold your phone at eye level. The photo is taken for you.</p>
+               <ul className="my-6 divide-y divide-slate-100 border-y border-slate-100 text-left text-sm">
+                 <li className="flex items-center gap-3 py-3"><Camera className="h-5 w-5 text-brand-600" />Allow camera access when asked</li>
+-                <li className="flex items-center gap-3 py-3"><MapPin className="h-5 w-5 text-brand-600" />{needsLocation ? "Be on campus with location turned on" : "Location check is off"}</li>
++                <li className="flex items-center gap-3 py-3"><MapPin className="h-5 w-5 text-brand-600" />{needsLocation ? "Turn location on. Outside campus is flagged for review" : "Location check is off"}</li>
+                 <li className="flex items-center gap-3 py-3"><ShieldCheck className="h-5 w-5 text-brand-600" />Your photo is checked and then discarded</li>
+               </ul>
++              {leaving && !retakingOut && done && <div className="mb-4"><RetakeNotice record={done} base={base} /></div>}
+               <DayWindow opens={today.data!.opens_at} late={today.data!.late_after} closes={today.data!.closes_at} />
+               <Button size="lg" className="mt-6 w-full" onClick={begin}><ScanFace className="h-5 w-5" />{leaving ? "Start check-out" : "Start check-in"}</Button>
+             </Card>
+@@ -213,13 +228,14 @@ export default function MarkAttendance() {
+               <Chip icon={ScanFace} state={faceState} label="Face detection" detail={faceState === "ok" ? "Face captured" : guide.guidance?.faces === 1 ? "Face found" : "Looking for your face"} />
+               {needsLocation ? (
+                 <Chip icon={MapPin} label="Campus geofence"
+-                  state={geo?.ok ? "ok" : locationBlocked || (geo && !geo.ok) ? "bad" : "wait"}
++                  state={geo?.ok ? "ok" : flagged ? "warn" : locationBlocked || (geo && !geo.ok && !geo.allowed) ? "bad" : "wait"}
+                   detail={locationBlocked ? location.error
+                     : !fix ? "Getting your location…"
+-                    : geo?.distance_m != null ? `${geo.ok ? "Inside" : "Not verified"}: ${Math.round(geo.distance_m)} m from college, accurate to ${Math.round(fix.accuracy)} m`
++                    : geo?.distance_m != null ? `${geo.ok ? "Inside" : flagged ? "Outside" : "Not verified"}: ${Math.round(geo.distance_m)} m from college, accurate to ${Math.round(fix.accuracy)} m`
+                     : geo?.message ?? "Checking…"} />
+               ) : <Badge>Location restriction is off</Badge>}
+-              {geo && !geo.ok && <p className="text-sm text-rose-700">{geo.message}</p>}
++              {geo && !geo.ok && !geo.allowed && <p className="text-sm text-rose-700">{geo.message}</p>}
++              {flagged && <p role="status" className="rounded-2xl border border-amber-200 bg-amber-50 p-3 text-sm font-medium text-amber-800">{geo!.message} You can still record it. It will be marked as outside campus and you can retake it today.</p>}
+               {phase === "sending" ? (
+                 <Button size="lg" className="w-full" loading>Verifying</Button>
+               ) : camera.error || locationBlocked ? (
+@@ -228,8 +244,8 @@ export default function MarkAttendance() {
+                   {locationBlocked && !camera.error && <Button variant="outline" className="w-full" onClick={submit}>Submit without location</Button>}
+                 </>
+               ) : (
+-                <Button size="lg" variant={guide.unavailable ? "primary" : "outline"} className="w-full" disabled={!camera.ready || (needsLocation && !fix)} onClick={submit}>
+-                  <Camera className="h-5 w-5" />Capture now
++                <Button size="lg" variant={guide.unavailable || flagged ? "primary" : "outline"} className="w-full" disabled={!camera.ready || (needsLocation && !fix)} onClick={submit}>
++                  <Camera className="h-5 w-5" />{flagged ? "Record from outside campus" : "Capture now"}
+                 </Button>
+               )}
+               <Button variant="ghost" className="w-full" disabled={phase === "sending"} onClick={() => { camera.stop(); location.stop(); setPhase("intro"); }}>Cancel</Button>
+@@ -247,7 +263,8 @@ export default function MarkAttendance() {
+                 <div className="rounded-xl bg-slate-50 p-3"><dt className="text-slate-500">Distance</dt><dd className="font-bold">{record.distance_m != null ? `${Math.round(record.distance_m)} m` : "—"}</dd></div>
+                 <div className="rounded-xl bg-slate-50 p-3"><dt className="text-slate-500">Face match</dt><dd className="font-bold">Verified</dd></div>
+               </dl>
+-              <Link to={home} className={cn(buttonClass({ size: "lg" }), "mt-6 w-full")}>Done</Link>
++              <div className="mt-4"><RetakeNotice record={record} base={base} /></div>
++              <Link to={home} onClick={() => setPhase("intro")} className={cn(buttonClass({ size: "lg" }), "mt-6 w-full")}>Done</Link>
+             </Result>
+           </motion.div>
+         )}
+diff --git a/migrations/versions/0003_outside_campus.py b/migrations/versions/0003_outside_campus.py
+new file mode 100644
+index 0000000..2ceda8d
+--- /dev/null
++++ b/migrations/versions/0003_outside_campus.py
+@@ -0,0 +1,31 @@
++"""attendance from outside campus, with retake
++
++Revision ID: 0003
++Revises: 0002
++"""
++
++from alembic import op
++import sqlalchemy as sa
++
++revision = "0003"
++down_revision = "0002"
++branch_labels = None
++depends_on = None
++
++
++def upgrade() -> None:
++    for name, kind, default in (("outside_campus", sa.Boolean(), "0"), ("check_out_outside", sa.Boolean(), "0"),
++                                ("retake_count", sa.Integer(), "0")):
++        op.add_column("attendance", sa.Column(name, kind, nullable=False, server_default=default))
++    op.create_index("ix_attendance_outside_campus", "attendance", ["outside_campus"])
++    op.add_column("attendance_settings",
++                  sa.Column("allow_outside_campus", sa.Boolean(), nullable=False, server_default="1"))
++
++
++def downgrade() -> None:
++    op.drop_index("ix_attendance_outside_campus", "attendance")
++    with op.batch_alter_table("attendance") as batch:
++        for name in ("outside_campus", "check_out_outside", "retake_count"):
++            batch.drop_column(name)
++    with op.batch_alter_table("attendance_settings") as batch:
++        batch.drop_column("allow_outside_campus")
+diff --git a/tests/test_college_api.py b/tests/test_college_api.py
+index 768743b..fbe92d0 100644
+--- a/tests/test_college_api.py
++++ b/tests/test_college_api.py
+@@ -52,6 +52,11 @@ class Api:
+                 "radius_m": 200, "is_enabled": True, **extra}
+         assert self.put("/api/location", json=body).status_code == 200
+ 
++    def allow_outside(self, allowed):
++        body = {k: v for k, v in self.get("/api/settings").json().items() if k not in ("holidays", "academic_years")}
++        response = self.put("/api/settings", json={**body, "allow_outside_campus": allowed})
++        assert response.status_code == 200, response.text
++
+     def member(self, kind="students", code="S001", **extra):
+         body = {"code": code, "name": f"Person {code}", "email": f"{code.lower()}@c.edu", "password": PASSWORD,
+                 **({"roll_number": f"R-{code}"} if kind == "students" else {"designation": "Lecturer"}), **extra}
+@@ -288,6 +293,7 @@ def test_inside_radius_is_accepted(api_):
+     ({"position": None}, "LOCATION_DENIED"),
+ ])
+ def test_location_rejections_are_logged(api_, kwargs, code):
++    api_.allow_outside(False)
+     _, auth = api_.ready_student()
+     response = api_.mark(auth, 1, **kwargs)
+     assert (response.status_code, response.json()["code"]) == (403, code)
+@@ -496,6 +502,7 @@ def _checkout(api_, auth, identity, position=CAMPUS, image=None):
+ 
+ 
+ def test_checkout_records_total_time_and_emails(api_, clock, outbox):
++    api_.allow_outside(False)
+     _, auth = api_.ready_student()
+     assert _checkout(api_, auth, 1).json()["code"] == "NOT_CHECKED_IN"
+     assert api_.mark(auth, 1).status_code == 201
+@@ -600,3 +607,46 @@ def test_mailer_sends_through_brevo_and_logs_without_body(api_, monkeypatch):
+     with api.main.app.state.sessions() as db:
+         assert [r.status for r in db.scalars(select(EmailLog))] == ["SENT"]
+     assert api_.get("/api/email").json()["configured"] is True
++
++
++def test_off_campus_check_in_is_flagged_and_can_be_retaken(api_, clock, outbox):
++    _, auth = api_.ready_student()
++    first = api_.mark(auth, 1, position=north_of_campus(900))
++    assert first.status_code == 201, first.text
++    assert first.json()["outside_campus"] and first.json()["can_retake_check_in"]
++    assert not first.json()["location_verified"]
++    assert api_.mark(auth, 2, position=CAMPUS).status_code == 422  # someone else's face still fails
++    clock("2026-03-10 09:10")
++    again = api_.mark(auth, 1).json()
++    assert not again["outside_campus"] and again["retake_count"] == 1 and again["location_verified"]
++    assert again["id"] == first.json()["id"]
++    assert api_.mark(auth, 1).json()["code"] == "ALREADY_MARKED"  # verified records cannot be retaken
++    clock("2026-03-10 17:00")
++    out = _checkout(api_, auth, 1, position=north_of_campus(900)).json()
++    assert out["check_out_outside"] and out["can_retake_check_out"]
++    fixed = _checkout(api_, auth, 1, image=face_png(1) + b"2").json()
++    assert not fixed["check_out_outside"]
++    assert _checkout(api_, auth, 1, image=face_png(1) + b"3").json()["code"] == "ALREADY_CHECKED_OUT"
++
++
++def test_weak_gps_is_accepted_but_flagged(api_):
++    _, auth = api_.ready_student()
++    assert api_.mark(auth, 1, accuracy=50000).json()["outside_campus"] is True
++
++
++def test_outside_list_is_limited_by_role(api_):
++    cs = api_.post("/api/departments", json={"code": "CS", "name": "Computer Science"}).json()
++    ee = api_.post("/api/departments", json={"code": "EE", "name": "Electronics"}).json()
++    for code, identity, dept in (("S001", 1, cs), ("S002", 2, ee)):
++        user = api_.member(code=code, department_id=dept["id"])
++        api_.enroll(user["id"], identity)
++        assert api_.mark(api_.sign_in_member(code), identity, position=north_of_campus(900)).status_code == 201
++    api_.member("faculty", "F001", department_id=cs["id"])
++    faculty = api_.sign_in_member("F001")
++    admin_rows = api_.get("/api/attendance/outside").json()
++    assert {r["code"] for r in admin_rows} == {"S001", "S002"} and admin_rows[0]["position"]
++    mine = api_.get("/api/attendance/outside", faculty).json()
++    assert [r["code"] for r in mine] == ["S001"]
++    assert "latitude" not in mine[0] and "position" not in mine[0]
++    api_.member(code="S009")
++    assert api_.get("/api/attendance/outside", api_.sign_in_member("S009")).status_code == 403

@@ -19,5 +19,15 @@ python-multipart>=0.0.9,<1   # required by FastAPI for multipart/form file uploa
 # original admin-console flow; the api/ + web/ pair is the new REST API +
 # browser client used by mobile apps and any custom web frontend.
 
+# College attendance application.
+SQLAlchemy>=2.0,<3
+alembic>=1.13,<2
+pydantic>=2.7,<3
+PyJWT>=2.8,<3
+argon2-cffi>=23.1
+tzdata>=2024.1               # Asia/Kolkata on Windows
+pywebpush>=2.0,<3            # phone and desktop alerts
+
 # Testing.
 pytest>=7.4,<9
+httpx>=0.27,<1               # FastAPI TestClient

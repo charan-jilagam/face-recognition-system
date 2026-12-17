@@ -1,0 +1,116 @@
+@import "tailwindcss";
+
+/* Deep college blue for structure, azure for action, marigold for "now" and late. */
+@theme {
+  --font-sans: "Instrument Sans Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Bricolage Grotesque Variable", "Instrument Sans Variable", ui-sans-serif, sans-serif;
+  --color-canvas: #f3f6fc;
+  --color-surface: #ffffff;
+  --color-ink: #101c3d;
+  --color-navy: #101c3d;
+  --color-marigold: #f5a524;
+  --color-brand-50: #edf3ff;
+  --color-brand-100: #dbe6ff;
+  --color-brand-200: #bdd0ff;
+  --color-brand-500: #3f72f5;
+  --color-brand-600: #2456e6;
+  --color-brand-700: #1b43bd;
+  --shadow-card: 0 1px 2px rgb(16 28 61 / 0.05);
+  --shadow-float: 0 18px 40px -18px rgb(16 28 61 / 0.35);
+}
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+.dark {
+  color-scheme: dark;
+  --color-canvas: #0d1428;
+  --color-surface: #16213f;
+  --color-navy: #f1efff;
+  --color-slate-50: #ffffff0a;
+  --color-slate-100: #ffffff14;
+  --color-slate-200: #ffffff24;
+  --color-slate-300: #5d5a86;
+  --color-slate-400: #908db8;
+  --color-slate-500: #aaa7cf;
+  --color-slate-600: #c5c3e2;
+  --color-slate-700: #dddcf2;
+  --color-slate-800: #ecebfa;
+  --color-slate-900: #f7f6ff;
+  --color-brand-50: #3f72f526;
+  --color-brand-100: #3f72f540;
+  --color-emerald-50: #10b98121;
+  --color-emerald-100: #10b98133;
+  --color-emerald-700: #6ee7b7;
+  --color-emerald-800: #a7f3d0;
+  --color-amber-50: #f59e0b21;
+  --color-amber-100: #f59e0b33;
+  --color-amber-700: #fcd34d;
+  --color-amber-800: #fde68a;
+  --color-amber-900: #fde68a;
+  --color-rose-50: #f43f5e21;
+  --color-rose-100: #f43f5e33;
+  --color-rose-700: #fda4af;
+  --color-rose-800: #fecdd3;
+}
+.dark .text-brand-600, .dark .text-brand-700 { color: #9db8ff; }
+
+/* Flat panel: white, hairline border, soft shadow. */
+.panel {
+  background: var(--color-surface);
+  border: 1px solid var(--color-slate-200);
+  box-shadow: var(--shadow-card);
+}
+
+body {
+  @apply bg-canvas font-sans text-slate-800 antialiased;
+}
+
+h1, h2, h3, .font-display {
+  font-family: var(--font-display);
+  letter-spacing: -0.015em;
+}
+
+/* Checkboxes that mean on/off look like switches. */
+input[type="checkbox"][role="switch"] {
+  appearance: none;
+  width: 2.5rem;
+  height: 1.5rem;
+  flex: none;
+  cursor: pointer;
+  border-radius: 999px;
+  background: radial-gradient(circle closest-side, #fff 80%, transparent 84%) left / 1.5rem 100% no-repeat #cbd5e1;
+  transition: background-position 0.15s, background-color 0.15s;
+}
+input[type="checkbox"][role="switch"]:checked {
+  background-color: var(--color-brand-600);
+  background-position: right;
+}
+input[type="checkbox"][role="switch"]:disabled { cursor: default; opacity: 0.45; }
+
+:focus-visible {
+  outline: 2px solid var(--color-brand-500);
+  outline-offset: 2px;
+}
+
+.scanline {
+  animation: scan 1.6s ease-in-out infinite alternate;
+}
+@keyframes scan {
+  from { top: 6%; }
+  to { top: 92%; }
+}
+
+.leaflet-container {
+  font-family: inherit;
+  z-index: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+
+@media print {
+  body { background: white; }
+  .no-print { display: none !important; }
+  .print-full { overflow: visible !important; box-shadow: none !important; border: 0 !important; }
+}

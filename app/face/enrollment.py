@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+import numpy as np
+
 from app.database.models import Person, get_or_create_person, insert_embedding
 from app.face.detector import FaceDetector
 from app.face.embedder import FaceEmbedder, InvalidEmbeddingError
@@ -34,6 +36,42 @@ class EnrollmentResult:
     embedding_generated: bool
     status: str  # "SUCCESS" | "REJECTED" | "ERROR"
     reason: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class FaceAnalysis:
+    """Outcome of detect -> single-face check -> quality gate -> embed."""
+
+    embedding: Optional[np.ndarray]
+    face_detected: bool
+    status: str  # "SUCCESS" | "REJECTED" | "ERROR"
+    reason: Optional[str] = None
+    face_count: int = 0
+
+
+def analyze_face_image(detector: FaceDetector, embedder: FaceEmbedder, image: np.ndarray) -> FaceAnalysis:
+    """Run the enrollment pipeline on an image in memory, without storing anything."""
+    try:
+        detections = detector.detect(image)
+    except Exception as exc:  # noqa: BLE001 - model init/runtime failures
+        return FaceAnalysis(None, False, "ERROR", f"Detection failure: {exc}")
+
+    if len(detections) == 0:
+        return FaceAnalysis(None, False, "REJECTED", "No face detected.")
+    if len(detections) > 1:
+        reason = f"Multiple faces detected ({len(detections)}); exactly one is required."
+        return FaceAnalysis(None, True, "REJECTED", reason, len(detections))
+
+    face = detections[0]
+    quality = check_face_quality(image, face.bbox_xyxy, face.det_score)
+    if not quality.passed:
+        return FaceAnalysis(None, True, "REJECTED", "; ".join(quality.reasons), 1)
+
+    try:
+        embedding = embedder.embed(image, face.landmarks)
+    except InvalidEmbeddingError as exc:
+        return FaceAnalysis(None, True, "REJECTED", str(exc), 1)
+    return FaceAnalysis(embedding, True, "SUCCESS", None, 1)
 
 
 def enroll_single_image(
@@ -64,70 +102,19 @@ def enroll_single_image(
             reason=str(exc),
         )
 
-    try:
-        detections = detector.detect(image)
-    except Exception as exc:  # noqa: BLE001 - model init/runtime failures
-        logger.error("Detection failed for %s: %s", image_path, exc)
+    analysis = analyze_face_image(detector, embedder, image)
+    if analysis.embedding is None:
+        log = logger.error if analysis.status == "ERROR" else logger.warning
+        log("Enrollment %s for %s: %s", analysis.status, image_path, analysis.reason)
         return EnrollmentResult(
             image_path=str(image_path),
             angle=angle_label,
-            face_detected=False,
+            face_detected=analysis.face_detected,
             embedding_generated=False,
-            status="ERROR",
-            reason=f"Detection failure: {exc}",
+            status=analysis.status,
+            reason=analysis.reason,
         )
-
-    if len(detections) == 0:
-        reason = "No face detected."
-        logger.warning("Enrollment REJECTED for %s: %s", image_path, reason)
-        return EnrollmentResult(
-            image_path=str(image_path),
-            angle=angle_label,
-            face_detected=False,
-            embedding_generated=False,
-            status="REJECTED",
-            reason=reason,
-        )
-
-    if len(detections) > 1:
-        reason = f"Multiple faces detected ({len(detections)}); exactly one is required."
-        logger.warning("Enrollment REJECTED for %s: %s", image_path, reason)
-        return EnrollmentResult(
-            image_path=str(image_path),
-            angle=angle_label,
-            face_detected=True,
-            embedding_generated=False,
-            status="REJECTED",
-            reason=reason,
-        )
-
-    face = detections[0]
-
-    quality = check_face_quality(image, face.bbox_xyxy, face.det_score)
-    if not quality.passed:
-        reason = "; ".join(quality.reasons)
-        logger.warning("Enrollment REJECTED for %s: %s", image_path, reason)
-        return EnrollmentResult(
-            image_path=str(image_path),
-            angle=angle_label,
-            face_detected=True,
-            embedding_generated=False,
-            status="REJECTED",
-            reason=reason,
-        )
-
-    try:
-        embedding = embedder.embed(image, face.landmarks)
-    except InvalidEmbeddingError as exc:
-        logger.warning("Enrollment REJECTED for %s: %s", image_path, exc)
-        return EnrollmentResult(
-            image_path=str(image_path),
-            angle=angle_label,
-            face_detected=True,
-            embedding_generated=False,
-            status="REJECTED",
-            reason=str(exc),
-        )
+    embedding = analysis.embedding
 
     try:
         insert_embedding(

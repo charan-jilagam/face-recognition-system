@@ -1,0 +1,1030 @@
+diff --git a/README.md b/README.md
+index 024b089..03cc07d 100644
+--- a/README.md
++++ b/README.md
+@@ -624,6 +624,29 @@ Set `GOOGLE_MAPS_API_KEY` in `.env` (enable the *Maps JavaScript API*) and
+ restart. Browsers can read a maps key, so restrict it in Google Cloud to your
+ site's address. Without a key, or if Google rejects it, OpenStreetMap is used.
+ 
++### Notifications
++
++The bell in the header lists check-ins, check-outs, corrections and leave
++updates. Outside-campus records also alert administrators and the faculty of the
++student's department.
++
++To receive alerts while the app is closed, open the bell and choose **Turn on
++alerts on this device**. This uses Web Push:
++
++- it needs HTTPS (or `localhost`) and `pywebpush` (in `requirements.txt`);
++- on iPhone, first add the site to the Home Screen;
++- the signing key is created at `data/vapid_private.pem`. Keep it private; if it
++  is replaced, devices have to turn alerts on again;
++- the server must be able to reach the browser vendors' push services.
++
++Signing out turns alerts off for that device.
++
++### Location accuracy
++
++Check-in waits for a fix within 25 m, or for 12 seconds, and keeps the best
++reading. Software cannot improve what the device reports: laptops and desktops
++without GPS can be out by kilometres. Use a phone with precise location allowed.
++
+ ### Daily use
+ 
+ - **Check out:** the same camera and location check as check-in. The record
+diff --git a/api/main.py b/api/main.py
+index e8c8452..7b538b7 100644
+--- a/api/main.py
++++ b/api/main.py
+@@ -28,13 +28,14 @@ from fastapi.responses import FileResponse, JSONResponse
+ from fastapi.staticfiles import StaticFiles
+ 
+ from api.deps import AppState
+-from api.routers import admin, attendance, auth, dashboard, face, health, leaves, people, persons, recognize
++from api.routers import admin, attendance, auth, dashboard, face, health, leaves, notifications, people, persons, recognize
+ from app import config
+ from app.college.attendance import get_location, get_settings, purge_pings
+ from app.college.core import AppError, RateLimiter
+ from app.college.database import database_url, make_engine, make_session_factory, run_migrations
+ from app.college.face import FaceService
+ from app.college.mailer import Mailer
++from app.college.push import Notifier
+ from app.face.detector import FaceDetector
+ from app.face.embedder import FaceEmbedder
+ from app.face.recognition import RecognitionEngine
+@@ -68,6 +69,7 @@ async def lifespan(app: FastAPI):
+     app.state.faces = FaceService(detector, embedder, engine)
+     app.state.limiter = RateLimiter()
+     app.state.mailer = Mailer(app.state.sessions)
++    app.state.notifier = Notifier(app.state.sessions)
+     with app.state.sessions() as session:
+         get_location(session)
+         app.state.faces.purge_expired(session, get_settings(session).face_retention_days)
+@@ -77,6 +79,7 @@ async def lifespan(app: FastAPI):
+     yield
+ 
+     app.state.mailer.close()
++    app.state.notifier.close()
+     db_engine.dispose()
+     logger.info("Shutting down.")
+ 
+@@ -121,7 +124,7 @@ async def security_headers(request: Request, call_next):
+ app.include_router(health.router)
+ app.include_router(persons.router)
+ app.include_router(recognize.router)
+-for college_router in (auth.router, *people.routers, face.router, attendance.router, dashboard.router, admin.router, leaves.router):
++for college_router in (auth.router, *people.routers, face.router, attendance.router, dashboard.router, admin.router, leaves.router, notifications.router):
+     app.include_router(college_router)
+ 
+ if FRONTEND_DIR.exists():
+diff --git a/api/routers/attendance.py b/api/routers/attendance.py
+index 53a575a..67d9929 100644
+--- a/api/routers/attendance.py
++++ b/api/routers/attendance.py
+@@ -56,6 +56,7 @@ def mark(request: Request, file: UploadFile = File(..., description="Live camera
+     record = attendance.mark_attendance(db, faces, user, read_image(file), latitude, longitude,
+                                         accuracy, ip=client_ip(request))
+     notify.attendance_email(request.app.state.mailer, user, record, "checkin")
++    request.app.state.notifier.attendance(db, user, record, "checkin")
+     return attendance.serialize_record(record)
+ 
+ 
+@@ -70,6 +71,7 @@ def checkout(request: Request, file: UploadFile = File(..., description="Live ca
+     record = attendance.check_out(db, faces, user, read_image(file), latitude, longitude, accuracy,
+                                   ip=client_ip(request))
+     notify.attendance_email(request.app.state.mailer, user, record, "checkout")
++    request.app.state.notifier.attendance(db, user, record, "checkout")
+     return attendance.serialize_record(record)
+ 
+ 
+@@ -223,6 +225,7 @@ def manual(body: ManualIn, request: Request, actor: User = Depends(require_admin
+     record = attendance.apply_correction(db, actor, user, body.date, body.status, body.reason, client_ip(request),
+                                          body.check_in, body.check_out)
+     notify.attendance_email(request.app.state.mailer, user, record, "manual")
++    request.app.state.notifier.attendance(db, user, record, "manual")
+     return attendance.serialize_record(record)
+ 
+ 
+@@ -247,6 +250,7 @@ def correct(record_id: int, body: CorrectionIn, request: Request, actor: User =
+     updated = attendance.apply_correction(db, actor, user, record.attendance_date, body.status, body.reason,
+                                           client_ip(request), body.check_in, body.check_out)
+     notify.attendance_email(request.app.state.mailer, user, updated, "manual")
++    request.app.state.notifier.attendance(db, user, updated, "manual")
+     return attendance.serialize_record(updated)
+ 
+ 
+diff --git a/api/routers/leaves.py b/api/routers/leaves.py
+index 00be7d6..00848c0 100644
+--- a/api/routers/leaves.py
++++ b/api/routers/leaves.py
+@@ -68,6 +68,7 @@ def apply(body: LeaveIn, request: Request, user: User = Depends(require_roles(*M
+     db.add(leave)
+     db.commit()
+     notify.leave_requested(request.app.state.mailer, db, user, leave)
++    request.app.state.notifier.leave_requested(db, user, leave)
+     return _serialize(db, [leave])[0]
+ 
+ 
+@@ -85,6 +86,7 @@ def decide(leave_id: int, body: LeaveDecisionIn, request: Request, actor: User =
+           ip=client_ip(request))
+     db.commit()
+     notify.leave_decided(request.app.state.mailer, db.get(User, leave.user_id), leave)
++    request.app.state.notifier.leave_decided(leave)
+     return _serialize(db, [leave])[0]
+ 
+ 
+diff --git a/api/routers/notifications.py b/api/routers/notifications.py
+new file mode 100644
+index 0000000..1fea8f7
+--- /dev/null
++++ b/api/routers/notifications.py
+@@ -0,0 +1,79 @@
++"""The signed-in user's notifications and device subscriptions."""
++
++from __future__ import annotations
++
++from fastapi import APIRouter, Depends, Request
++from pydantic import BaseModel, Field
++from sqlalchemy import delete, func, select, update
++from sqlalchemy.orm import Session
++
++from api.security import current_user, get_db
++from app.college import push
++from app.college.core import iso_local, now_local
++from app.college.models import Notification, PushSubscription, User
++
++router = APIRouter(prefix="/api/notifications", tags=["notifications"])
++MAX_DEVICES = 5
++
++
++class Keys(BaseModel):
++    p256dh: str = Field(min_length=20, max_length=200)
++    auth: str = Field(min_length=8, max_length=100)
++
++
++class SubscriptionIn(BaseModel):
++    endpoint: str = Field(max_length=600)
++    keys: Keys
++
++
++class EndpointIn(BaseModel):
++    endpoint: str = Field(max_length=600)
++
++
++@router.get("")
++def index(user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
++    mine = select(Notification).where(Notification.user_id == user.id)
++    unread = db.scalar(select(func.count()).select_from(Notification)
++                       .where(Notification.user_id == user.id, Notification.read_at.is_(None)))
++    rows = db.scalars(mine.order_by(Notification.id.desc()).limit(30))
++    return {"unread": unread, "items": [{"id": n.id, "at": iso_local(n.at), "title": n.title, "body": n.body,
++                                         "url": n.url, "read": n.read_at is not None} for n in rows]}
++
++
++@router.post("/read")
++def mark_read(user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
++    db.execute(update(Notification).where(Notification.user_id == user.id, Notification.read_at.is_(None))
++               .values(read_at=now_local()))
++    db.commit()
++    return {"unread": 0}
++
++
++@router.get("/push-key")
++def push_key(_: User = Depends(current_user)) -> dict:
++    return {"key": push.public_key()}
++
++
++@router.post("/subscribe")
++def subscribe(body: SubscriptionIn, request: Request, user: User = Depends(current_user),
++              db: Session = Depends(get_db)) -> dict:
++    request.app.state.limiter.check(f"subscribe:{user.id}", 10)
++    push.check_endpoint(body.endpoint)
++    row = db.scalar(select(PushSubscription).where(PushSubscription.endpoint == body.endpoint))
++    if row is None:
++        row = PushSubscription(endpoint=body.endpoint)
++        db.add(row)
++    row.user_id, row.p256dh, row.auth, row.created_at = user.id, body.keys.p256dh, body.keys.auth, now_local()
++    db.flush()
++    keep = db.scalars(select(PushSubscription.id).where(PushSubscription.user_id == user.id)
++                      .order_by(PushSubscription.created_at.desc()).limit(MAX_DEVICES)).all()
++    db.execute(delete(PushSubscription).where(PushSubscription.user_id == user.id, PushSubscription.id.not_in(keep)))
++    db.commit()
++    return {"subscribed": True}
++
++
++@router.post("/unsubscribe")
++def unsubscribe(body: EndpointIn, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
++    db.execute(delete(PushSubscription).where(PushSubscription.endpoint == body.endpoint,
++                                              PushSubscription.user_id == user.id))
++    db.commit()
++    return {"subscribed": False}
+diff --git a/app/college/models.py b/app/college/models.py
+index 4fe8c0c..a94afe1 100644
+--- a/app/college/models.py
++++ b/app/college/models.py
+@@ -283,3 +283,26 @@ class EmailLog(Base):
+     kind: Mapped[str] = mapped_column(String(30))
+     status: Mapped[str] = mapped_column(String(10))
+     error: Mapped[str] = mapped_column(String(300), default="")
++
++
++class Notification(Base):
++    __tablename__ = "notifications"
++    id: Mapped[int] = mapped_column(primary_key=True)
++    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
++    at: Mapped[datetime] = mapped_column(DateTime)
++    title: Mapped[str] = mapped_column(String(120))
++    body: Mapped[str] = mapped_column(String(300))
++    url: Mapped[str] = mapped_column(String(120))
++    read_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
++
++
++class PushSubscription(Base):
++    """One browser that asked for alerts. Belongs to whoever is signed in on it."""
++
++    __tablename__ = "push_subscriptions"
++    id: Mapped[int] = mapped_column(primary_key=True)
++    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
++    endpoint: Mapped[str] = mapped_column(String(600), unique=True)
++    p256dh: Mapped[str] = mapped_column(String(200))
++    auth: Mapped[str] = mapped_column(String(100))
++    created_at: Mapped[datetime] = mapped_column(DateTime)
+diff --git a/app/college/push.py b/app/college/push.py
+new file mode 100644
+index 0000000..755a5bd
+--- /dev/null
++++ b/app/college/push.py
+@@ -0,0 +1,134 @@
++"""In-app notifications, with Web Push to devices that opted in.
++
++Every notification is stored for the bell in the app. Push delivery runs off the
++request thread and never raises into it.
++"""
++
++from __future__ import annotations
++
++import base64
++import json
++import logging
++import os
++from concurrent.futures import ThreadPoolExecutor
++from typing import Iterable, Optional
++from urllib.parse import urlsplit
++
++from cryptography.hazmat.primitives import serialization
++from py_vapid import Vapid01
++from pywebpush import WebPushException, webpush
++from sqlalchemy import delete, select
++
++from app import config
++from app.college.core import AppError, now_local
++from app.college.models import ADMIN, FACULTY, STUDENT, Attendance, LeaveRequest, Notification, PushSubscription, User
++
++logger = logging.getLogger(__name__)
++
++# The server POSTs to whatever endpoint a browser registers, so only the
++# browser vendors' push services are accepted.
++PUSH_HOSTS = ("fcm.googleapis.com", "updates.push.services.mozilla.com", ".push.apple.com", ".notify.windows.com")
++
++
++def check_endpoint(endpoint: str) -> None:
++    parts = urlsplit(endpoint)
++    host = parts.hostname or ""
++    known = any(host.endswith(h) if h.startswith(".") else host == h for h in PUSH_HOSTS)
++    if parts.scheme != "https" or parts.username or parts.port not in (None, 443) or not known:
++        raise AppError(422, "PUSH_UNSUPPORTED", "This browser's notification service is not supported.")
++
++
++def vapid() -> Vapid01:
++    """The server's push identity, created once and kept with the data."""
++    path = config.DATA_DIR / "vapid_private.pem"
++    if not path.exists():
++        key = Vapid01()
++        key.generate_keys()
++        key.save_key(str(path))
++        os.chmod(path, 0o600)
++    return Vapid01.from_file(str(path))
++
++
++def public_key() -> str:
++    point = vapid().public_key.public_bytes(serialization.Encoding.X962,
++                                            serialization.PublicFormat.UncompressedPoint)
++    return base64.urlsafe_b64encode(point).rstrip(b"=").decode()
++
++
++class Notifier:
++    def __init__(self, sessions) -> None:
++        self.sessions = sessions
++        self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="push")
++
++    def close(self) -> None:
++        self.pool.shutdown(wait=True)
++
++    def send(self, user_ids: Iterable[int], title: str, body: str, path: str) -> None:
++        """``path`` is relative to the reader's area, e.g. "history"."""
++        ids = list(dict.fromkeys(user_ids))
++        if not ids:
++            return
++        try:
++            with self.sessions() as db:
++                users = db.scalars(select(User).where(User.id.in_(ids), User.is_active.is_(True))).unique().all()
++                jobs = []
++                for user in users:
++                    url = f"/{user.role.lower()}/{path}"
++                    db.add(Notification(user_id=user.id, at=now_local(), title=title[:120], body=body[:300], url=url))
++                    for sub in db.scalars(select(PushSubscription).where(PushSubscription.user_id == user.id)):
++                        jobs.append((sub.endpoint, sub.p256dh, sub.auth, url))
++                db.commit()
++            for endpoint, p256dh, auth, url in jobs:
++                self.pool.submit(self._push, endpoint, p256dh, auth, {"title": title, "body": body, "url": url})
++        except Exception:  # a notification must never undo or fail the action it reports
++            logger.exception("Could not create notification")
++
++    def _push(self, endpoint: str, p256dh: str, auth: str, message: dict) -> None:
++        try:
++            sender = os.environ.get("EMAIL_FROM") or "admin@example.com"
++            webpush({"endpoint": endpoint, "keys": {"p256dh": p256dh, "auth": auth}}, json.dumps(message),
++                    vapid_private_key=vapid(), vapid_claims={"sub": f"mailto:{sender}"}, timeout=10, ttl=43200)
++        except WebPushException as exc:
++            if exc.response is not None and exc.response.status_code in (404, 410):  # unsubscribed
++                with self.sessions() as db:
++                    db.execute(delete(PushSubscription).where(PushSubscription.endpoint == endpoint))
++                    db.commit()
++            else:
++                logger.warning("Push failed: %s", type(exc).__name__)
++        except Exception as exc:
++            logger.warning("Push failed: %s", type(exc).__name__)
++
++    # -- events ---------------------------------------------------------------
++
++    def attendance(self, db, user: User, record: Attendance, event: str) -> None:
++        """``event`` is "checkin", "checkout" or "manual"."""
++        clock = lambda value: value.strftime("%I:%M %p").lstrip("0") if value else "-"
++        away = {"checkin": record.outside_campus, "checkout": record.check_out_outside}.get(event, False)
++        title = {"checkin": "Attendance marked", "checkout": "Checked out",
++                 "manual": "Attendance updated"}[event]
++        body = {"checkin": f"Login at {clock(record.check_in_at)}.",
++                "checkout": f"Logout at {clock(record.check_out_at)}.",
++                "manual": f"An administrator updated {record.attendance_date:%d %b}."}[event]
++        if away:
++            body += " Recorded outside campus. You can retake it today."
++        self.send([user.id], title, body, "attendance" if away else "history")
++        if away:
++            self._outside(db, user, event)
++
++    def _outside(self, db, user: User, event: str) -> None:
++        """Tell administrators, and the faculty of a student's own department."""
++        reviewers = db.scalars(select(User).where(User.role.in_((ADMIN, FACULTY)), User.id != user.id)).unique().all()
++        department = user.profile.department_id if user.profile else None
++        ids = [r.id for r in reviewers
++               if r.role == ADMIN or (user.role == STUDENT and department is not None
++                                      and r.profile is not None and r.profile.department_id == department)]
++        step = "check-in" if event == "checkin" else "check-out"
++        self.send(ids, "Outside campus", f"{user.person.name}'s {step} was recorded outside campus.", "outside")
++
++    def leave_requested(self, db, user: User, leave: LeaveRequest) -> None:
++        admins = db.scalars(select(User.id).where(User.role == ADMIN)).all()
++        self.send(admins, "Leave request", f"{user.person.name} asked for leave from {leave.start_date:%d %b}.", "leaves")
++
++    def leave_decided(self, leave: LeaveRequest) -> None:
++        self.send([leave.user_id], f"Leave {leave.status.lower()}",
++                  f"Your leave from {leave.start_date:%d %b} was {leave.status.lower()}.", "leave")
+diff --git a/frontend/index.html b/frontend/index.html
+index 2436fca..a6d122f 100644
+--- a/frontend/index.html
++++ b/frontend/index.html
+@@ -4,6 +4,8 @@
+     <meta charset="UTF-8" />
+     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+     <meta name="theme-color" content="#5b3df5" />
++    <link rel="manifest" href="/manifest.webmanifest" />
++    <link rel="apple-touch-icon" href="/icon-192.png" />
+     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+     <title>SmartAttend: Face Recognition Attendance</title>
+   </head>
+diff --git a/frontend/public/icon-192.png b/frontend/public/icon-192.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..845f21f7a00fdaf58844b737a1616066d0f5d422
+GIT binary patch
+literal 3349
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/frontend/public/manifest.webmanifest b/frontend/public/manifest.webmanifest
+new file mode 100644
+index 0000000..e34a71b
+--- /dev/null
++++ b/frontend/public/manifest.webmanifest
+@@ -0,0 +1,9 @@
++{
++  "name": "CampusPresence",
++  "short_name": "Presence",
++  "start_url": "/",
++  "display": "standalone",
++  "background_color": "#f3f6fc",
++  "theme_color": "#2456e6",
++  "icons": [{ "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" }]
++}
+diff --git a/frontend/public/sw.js b/frontend/public/sw.js
+new file mode 100644
+index 0000000..2d1df9a
+--- /dev/null
++++ b/frontend/public/sw.js
+@@ -0,0 +1,19 @@
++/* Shows alerts while the app is closed. It deliberately caches nothing. */
++self.addEventListener("push", (event) => {
++  let message = {};
++  try { message = event.data.json(); } catch { /* a push with no readable body */ }
++  event.waitUntil(self.registration.showNotification(message.title || "CampusPresence", {
++    body: message.body || "", icon: "/icon-192.png", data: { url: message.url || "/" },
++  }));
++});
++
++self.addEventListener("notificationclick", (event) => {
++  event.notification.close();
++  const url = new URL(event.notification.data?.url || "/", self.location.origin).href;
++  event.waitUntil(clients.matchAll({ type: "window", includeUncontrolled: true }).then(async (open) => {
++    const window = open[0];
++    if (!window) return clients.openWindow(url);
++    await window.focus();
++    return window.navigate(url).catch(() => clients.openWindow(url));
++  }));
++});
+diff --git a/frontend/src/components/Chrome.tsx b/frontend/src/components/Chrome.tsx
+index 62ef8ce..609a2f2 100644
+--- a/frontend/src/components/Chrome.tsx
++++ b/frontend/src/components/Chrome.tsx
+@@ -25,8 +25,8 @@ export function ThemeToggle() {
+   );
+ }
+ 
+-export function Dropdown({ label, trigger, triggerClass = iconButton, children }: {
+-  label: string; trigger: ReactNode; triggerClass?: string; children: (close: () => void) => ReactNode;
++export function Dropdown({ label, trigger, triggerClass = iconButton, panelClass = "absolute right-0 top-[calc(100%+0.5rem)] w-60", children }: {
++  label: string; trigger: ReactNode; triggerClass?: string; panelClass?: string; children: (close: () => void) => ReactNode;
+ }) {
+   const [open, setOpen] = useState(false);
+   const holder = useRef<HTMLDivElement>(null);
+@@ -44,7 +44,7 @@ export function Dropdown({ label, trigger, triggerClass = iconButton, children }
+       <AnimatePresence>
+         {open && (
+           <motion.div initial={{ opacity: 0, y: -6, scale: 0.97 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: -6 }} transition={{ duration: 0.14 }}
+-            className="panel shadow-float absolute right-0 top-[calc(100%+0.5rem)] z-50 w-60 rounded-2xl p-2">
++            className={cn("panel shadow-float z-50 rounded-2xl p-2", panelClass)}>
+             {children(() => setOpen(false))}
+           </motion.div>
+         )}
+diff --git a/frontend/src/components/DutyTracker.tsx b/frontend/src/components/DutyTracker.tsx
+index c51d9eb..cf6706f 100644
+--- a/frontend/src/components/DutyTracker.tsx
++++ b/frontend/src/components/DutyTracker.tsx
+@@ -32,6 +32,8 @@ export function DutyTracker() {
+     if (!sharing) return;
+     const send = () => navigator.geolocation?.getCurrentPosition(
+       ({ coords }) => {
++        // A very rough network estimate would draw a false trip away from campus.
++        if (coords.accuracy > 500) return setProblem("Waiting for a more precise position.");
+         setProblem("");
+         api.post("/attendance/ping", { latitude: coords.latitude, longitude: coords.longitude, accuracy: coords.accuracy })
+           .catch(() => refresh());
+diff --git a/frontend/src/components/NotificationBell.tsx b/frontend/src/components/NotificationBell.tsx
+new file mode 100644
+index 0000000..c174eea
+--- /dev/null
++++ b/frontend/src/components/NotificationBell.tsx
+@@ -0,0 +1,92 @@
++import { Bell, BellRing } from "lucide-react";
++import { useCallback, useEffect, useRef, useState } from "react";
++import { Link } from "react-router-dom";
++import { toast } from "sonner";
++import { api, errorMessage, get } from "@/lib/api";
++import { disablePush, enablePush, pushSupported, syncPush } from "@/lib/push";
++import { cn, formatDate, formatTime } from "@/lib/utils";
++import { Dropdown, iconButton } from "./Chrome";
++
++interface Note { id: number; at: string; title: string; body: string; url: string; read: boolean }
++
++export function NotificationBell() {
++  const [data, setData] = useState<{ unread: number; items: Note[] }>({ unread: 0, items: [] });
++  const [push, setPush] = useState(false);
++  const newest = useRef<number | null>(null);
++
++  const load = useCallback(() => {
++    get<{ unread: number; items: Note[] }>("/notifications").then((next) => {
++      if (!next?.items) return;
++      const top = next.items[0];
++      // Pop up only what arrived while the app was open.
++      if (top && newest.current !== null && top.id > newest.current) toast(top.title, { description: top.body });
++      newest.current = top?.id ?? 0;
++      setData(next);
++    }).catch(() => {});
++  }, []);
++
++  useEffect(() => {
++    load();
++    syncPush().then(setPush).catch(() => {});
++    const timer = setInterval(() => document.visibilityState === "visible" && load(), 20000);
++    window.addEventListener("attendance-changed", load);
++    return () => { clearInterval(timer); window.removeEventListener("attendance-changed", load); };
++  }, [load]);
++
++  const toggle = async () => {
++    try {
++      if (push) await disablePush();
++      else await enablePush();
++      setPush(!push);
++      toast.success(push ? "Alerts turned off on this device" : "Alerts turned on for this device");
++    } catch (e) {
++      toast.error(e instanceof Error && !("isAxiosError" in e) ? e.message : errorMessage(e));
++    }
++  };
++
++  const read = () => {
++    if (!data.unread) return;
++    api.post("/notifications/read").then(() => setData((d) => ({ unread: 0, items: d.items.map((n) => ({ ...n, read: true })) }))).catch(() => {});
++  };
++
++  const label = data.unread ? `Notifications, ${data.unread} unread` : "Notifications";
++  return (
++    <Dropdown label={label} triggerClass={cn(iconButton, "relative")} panelClass="fixed inset-x-3 top-16 sm:absolute sm:inset-x-auto sm:right-0 sm:top-[calc(100%+0.5rem)] sm:w-96"
++      trigger={<>
++        <Bell className="h-[18px] w-[18px]" />
++        {data.unread > 0 && <span className="absolute -right-1 -top-1 grid h-5 min-w-5 place-items-center rounded-full bg-rose-600 px-1 text-[11px] font-bold text-white">{data.unread > 9 ? "9+" : data.unread}</span>}
++      </>}>
++      {(close) => (
++        <div>
++          <div className="flex items-center justify-between gap-3 px-3 py-2">
++            <p className="font-bold text-navy">Notifications</p>
++            {data.unread > 0 && <button className="text-sm font-semibold text-brand-600" onClick={read}>Mark all read</button>}
++          </div>
++          {data.items.length === 0 ? <p className="px-3 py-8 text-center text-sm text-slate-500">Nothing yet. Check-ins and leave updates appear here.</p> : (
++            <ul className="max-h-[50dvh] divide-y divide-slate-100 overflow-y-auto">
++              {data.items.map((n) => (
++                <li key={n.id}>
++                  <Link to={n.url} onClick={() => { read(); close(); }} className="flex gap-3 rounded-xl px-3 py-3 hover:bg-brand-50">
++                    <span className={cn("mt-1.5 h-2 w-2 shrink-0 rounded-full", n.read ? "bg-transparent" : "bg-brand-600")} />
++                    <span className="min-w-0 text-sm">
++                      <b className="block text-navy">{n.title}</b>
++                      <span className="block break-words text-slate-600">{n.body}</span>
++                      <span className="block text-xs text-slate-500">{formatDate(n.at.slice(0, 10))}, {formatTime(n.at)}</span>
++                    </span>
++                  </Link>
++                </li>
++              ))}
++            </ul>
++          )}
++          <div className="border-t border-slate-100 px-3 pb-1 pt-3">
++            {pushSupported() ? (
++              <button onClick={toggle} className="flex w-full items-center justify-center gap-2 rounded-xl border border-slate-200 py-2.5 text-sm font-semibold text-navy hover:bg-brand-50">
++                <BellRing className="h-4 w-4" />{push ? "Turn off alerts on this device" : "Turn on alerts on this device"}
++              </button>
++            ) : <p className="pb-2 text-xs text-slate-500">Alerts outside the app need HTTPS. On iPhone, first add this site to your Home Screen.</p>}
++          </div>
++        </div>
++      )}
++    </Dropdown>
++  );
++}
+diff --git a/frontend/src/components/layout/Layouts.tsx b/frontend/src/components/layout/Layouts.tsx
+index 4b68560..4a083d5 100644
+--- a/frontend/src/components/layout/Layouts.tsx
++++ b/frontend/src/components/layout/Layouts.tsx
+@@ -9,6 +9,7 @@ import { useAuth } from "@/lib/auth";
+ import { cn, titleCase } from "@/lib/utils";
+ import { Avatar, PageSkeleton } from "../ui";
+ import { Brand, Dropdown, iconButton, menuItem, ThemeToggle } from "../Chrome";
++import { NotificationBell } from "../NotificationBell";
+ import { DutyTracker } from "../DutyTracker";
+ 
+ interface Item { to: string; label: string; icon: LucideIcon; short?: string }
+@@ -98,10 +99,11 @@ function Shell({ items, bottomNav }: { items: Item[]; bottomNav?: boolean }) {
+ 
+       <header className="no-print sticky top-0 z-30 flex items-center gap-2 border-b border-slate-200/70 bg-surface/95 px-4 py-3 sm:px-6 lg:border-0 lg:bg-canvas/95 lg:px-8">
+         <button className={cn(iconButton, "lg:hidden")} aria-label="Open menu" onClick={() => setOpen(true)}><Menu className="h-5 w-5" /></button>
+-        <div className="min-w-0 lg:hidden [&>div>span:first-child]:hidden [&>div>span:last-child]:block [&>div>span:last-child]:truncate"><Brand /></div>
++        <div className="min-w-0 lg:hidden [&>div>span:first-child]:hidden [&>div>span:last-child]:block [&>div>span:last-child]:truncate max-[24rem]:[&>div>span:last-child]:text-[15px]"><Brand /></div>
+         <p className="hidden text-sm text-slate-500 lg:block">{todayLabel}</p>
+         <div className="ml-auto flex items-center gap-2">
+-          <QuickActions />
++          <div className="max-[27rem]:hidden"><QuickActions /></div>
++          <NotificationBell />
+           <ThemeToggle />
+           <ProfileMenu />
+         </div>
+@@ -140,12 +142,14 @@ function Shell({ items, bottomNav }: { items: Item[]; bottomNav?: boolean }) {
+   );
+ }
+ 
++const quickLinks = (role: string): [string, string, LucideIcon][] => role === "ADMIN"
++    ? [["students", "Add a student", GraduationCap], ["attendance?manual=1", "Add attendance", ClipboardCheck], ["leaves", "Review leave", CalendarOff], ["location", "Location settings", MapPin], ["reports", "View reports", BarChart3]]
++    : [["attendance", "Check in or out", ScanFace], ["leave", "Apply for leave", CalendarOff], ["history", "My attendance", History]];
++
+ function QuickActions() {
+   const { user } = useAuth();
+   const base = `/${user!.role.toLowerCase()}`;
+-  const actions: [string, string, LucideIcon][] = user!.role === "ADMIN"
+-    ? [["students", "Add a student", GraduationCap], ["attendance?manual=1", "Add attendance", ClipboardCheck], ["leaves", "Review leave", CalendarOff], ["location", "Location settings", MapPin], ["reports", "View reports", BarChart3]]
+-    : [["attendance", "Check in or out", ScanFace], ["leave", "Apply for leave", CalendarOff], ["history", "My attendance", History]];
++  const actions = quickLinks(user!.role);
+   return (
+     <Dropdown label="Quick actions" trigger={<Zap className="h-[18px] w-[18px]" />}>
+       {(close) => actions.map(([to, label, Icon]) => (
+@@ -167,6 +171,7 @@ function ProfileMenu() {
+             <p className="truncate text-xs text-slate-500">{user!.email}</p>
+           </div>
+           {user!.role !== "ADMIN" && <Link to={`${base}/profile`} onClick={close} className={menuItem}><UserRound className="h-4 w-4" />My profile</Link>}
++          {quickLinks(user!.role).map(([to, label, Icon]) => <Link key={to} to={`${base}/${to}`} onClick={close} className={cn(menuItem, "min-[27rem]:hidden")}><Icon className="h-4 w-4" />{label}</Link>)}
+           <Link to="/change-password" onClick={close} className={menuItem}><KeyRound className="h-4 w-4" />Change password</Link>
+           <button onClick={logout} className={menuItem}><LogOut className="h-4 w-4" />Sign out</button>
+         </>
+diff --git a/frontend/src/lib/auth.tsx b/frontend/src/lib/auth.tsx
+index ed01846..86abee8 100644
+--- a/frontend/src/lib/auth.tsx
++++ b/frontend/src/lib/auth.tsx
+@@ -1,3 +1,4 @@
++import { disablePush } from "./push";
+ import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
+ import { toast } from "sonner";
+ import { api, setSessionEndHandler } from "./api";
+@@ -34,6 +35,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
+   }, []);
+ 
+   const logout = useCallback(async () => {
++    await disablePush().catch(() => {});
+     await api.post("/auth/logout").catch(() => {});
+     setUser(null);
+   }, []);
+diff --git a/frontend/src/lib/geo.ts b/frontend/src/lib/geo.ts
+index dc37c6b..c27dfbf 100644
+--- a/frontend/src/lib/geo.ts
++++ b/frontend/src/lib/geo.ts
+@@ -8,26 +8,39 @@ const GEO_ERRORS: Record<number, string> = {
+   3: "Finding your location is taking too long. Move near a window.",
+ };
+ 
+-/** Watches GPS and keeps the most accurate recent fix. */
++/** A reading this close needs no further waiting. */
++const GOOD_M = 25;
++const SETTLE_MS = 12000;
++
++/**
++ * Watches GPS and keeps the most accurate recent fix. The first reading is often
++ * a rough network estimate, so `settled` waits for a good one or a few seconds.
++ */
+ export function useLocationFix() {
+   const [fix, setFix] = useState<Fix | null>(null);
+   const [error, setError] = useState("");
+   const watch = useRef<number | null>(null);
++  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
++  const [waited, setWaited] = useState(false);
+ 
+   const stop = useCallback(() => {
+     if (watch.current !== null) navigator.geolocation?.clearWatch(watch.current);
+     watch.current = null;
++    if (timer.current !== null) clearTimeout(timer.current);
++    timer.current = null;
+   }, []);
+ 
+   const start = useCallback(() => {
+     stop();
+     setError("");
+     setFix(null);
++    setWaited(false);
+     if (!navigator.geolocation) return setError("This browser cannot report a location.");
+     watch.current = navigator.geolocation.watchPosition(
+       ({ coords }) => {
+         const next = { latitude: coords.latitude, longitude: coords.longitude, accuracy: coords.accuracy, at: Date.now() };
+         setError("");
++        timer.current ??= setTimeout(() => setWaited(true), SETTLE_MS);
+         setFix((best) => (!best || next.accuracy <= best.accuracy || next.at - best.at > 15000 ? next : best));
+       },
+       (e) => setError(GEO_ERRORS[e.code] ?? "Location could not be read."),
+@@ -37,5 +50,6 @@ export function useLocationFix() {
+ 
+   useEffect(() => stop, [stop]);
+ 
+-  return { fix, error, start, stop };
++  const settled = Boolean(fix && (fix.accuracy <= GOOD_M || waited));
++  return { fix, settled, error, start, stop };
+ }
+diff --git a/frontend/src/lib/push.ts b/frontend/src/lib/push.ts
+new file mode 100644
+index 0000000..58b1874
+--- /dev/null
++++ b/frontend/src/lib/push.ts
+@@ -0,0 +1,38 @@
++/* Phone and desktop alerts: a service worker plus a push subscription for this browser. */
++import { api, get } from "./api";
++
++export const pushSupported = () =>
++  "serviceWorker" in navigator && "PushManager" in window && "Notification" in window && window.isSecureContext;
++
++const current = async () => (await navigator.serviceWorker.getRegistration())?.pushManager.getSubscription() ?? null;
++
++const keyBytes = (key: string) =>
++  Uint8Array.from(atob(key.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (key.length % 4)) % 4)), (c) => c.charCodeAt(0));
++
++export async function enablePush(): Promise<void> {
++  if ((await Notification.requestPermission()) !== "granted") throw new Error("Notifications are blocked for this site in your browser settings.");
++  await navigator.serviceWorker.register("/sw.js");
++  const registration = await navigator.serviceWorker.ready;
++  const { key } = await get<{ key: string }>("/notifications/push-key");
++  const subscription = (await registration.pushManager.getSubscription())
++    ?? (await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(key) }));
++  await api.post("/notifications/subscribe", subscription.toJSON());
++}
++
++/** True when this browser already receives alerts; also hands it to whoever is signed in now. */
++export async function syncPush(): Promise<boolean> {
++  if (!pushSupported() || Notification.permission !== "granted") return false;
++  const subscription = await current();
++  if (!subscription) return false;
++  await api.post("/notifications/subscribe", subscription.toJSON());
++  return true;
++}
++
++/** Called before signing out, so a shared device stops showing the previous person's alerts. */
++export async function disablePush(): Promise<void> {
++  if (!pushSupported()) return;
++  const subscription = await current();
++  if (!subscription) return;
++  await api.post("/notifications/unsubscribe", { endpoint: subscription.endpoint }).catch(() => {});
++  await subscription.unsubscribe();
++}
+diff --git a/frontend/src/pages/admin/Location.tsx b/frontend/src/pages/admin/Location.tsx
+index d789a25..d7194cb 100644
+--- a/frontend/src/pages/admin/Location.tsx
++++ b/frontend/src/pages/admin/Location.tsx
+@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
+ import { toast } from "sonner";
+ import { MapView } from "@/components/MapView";
+ import { Button, Card, ErrorState, Field, Input, PageHeader, PageSkeleton } from "@/components/ui";
++import { useLocationFix } from "@/lib/geo";
+ import { api, errorMessage, get } from "@/lib/api";
+ import type { CampusLocation } from "@/lib/types";
+ import { useQuery } from "@/lib/useQuery";
+@@ -26,6 +27,21 @@ export default function LocationPage() {
+   const spots = useMemo(() => (chosen ? [{ latitude: lat, longitude: lon, label: "College location" }] : []), [chosen, lat, lon]);
+   const place = useCallback((latitude: number, longitude: number) => setForm((f) => f && { ...f, latitude: latitude.toFixed(6), longitude: longitude.toFixed(6) }), []);
+ 
++  // Sample until the fix is sharp: a rough college point would flag everyone as outside.
++  const gps = useLocationFix();
++  const { fix, settled, error: gpsError, stop } = gps;
++  const [locating, setLocating] = useState(false);
++  useEffect(() => {
++    if (!locating) return;
++    if (gpsError && !fix) { toast.error(gpsError); setLocating(false); stop(); }
++    else if (fix && settled) {
++      if (fix.accuracy <= 100) { place(fix.latitude, fix.longitude); toast.success(`Position set, accurate to ${Math.round(fix.accuracy)} m`); }
++      else toast.error(`Only accurate to ${Math.round(fix.accuracy)} m. Use a phone at the college, or click the map.`);
++      setLocating(false);
++      stop();
++    }
++  }, [locating, fix, settled, gpsError, stop, place]);
++
+   if (loaded.error) return <ErrorState message={loaded.error} onRetry={loaded.reload} />;
+   if (!form) return <PageSkeleton />;
+ 
+@@ -34,13 +50,6 @@ export default function LocationPage() {
+   const valid = form.latitude.trim() !== "" && form.longitude.trim() !== "" && Math.abs(latitude) <= 90 && Math.abs(longitude) <= 180;
+   const set = (patch: Partial<typeof form>) => setForm({ ...form, ...patch });
+ 
+-  const locate = () =>
+-    navigator.geolocation?.getCurrentPosition(
+-      ({ coords }) => { place(coords.latitude, coords.longitude); toast.info(`Using your position (±${Math.round(coords.accuracy)} m)`); },
+-      () => toast.error("Could not read your location."),
+-      { enableHighAccuracy: true, timeout: 15000 },
+-    );
+-
+   const save = async () => {
+     setBusy(true);
+     try {
+@@ -64,7 +73,7 @@ export default function LocationPage() {
+             <Field label="Latitude"><Input inputMode="decimal" value={form.latitude} onChange={(e) => set({ latitude: e.target.value })} /></Field>
+             <Field label="Longitude"><Input inputMode="decimal" value={form.longitude} onChange={(e) => set({ longitude: e.target.value })} /></Field>
+           </div>
+-          <Button variant="outline" className="w-full" onClick={locate}><LocateFixed className="h-4 w-4" />Use my current location</Button>
++          <Button variant="outline" className="w-full" loading={locating} onClick={() => { setLocating(true); gps.start(); }}><LocateFixed className="h-4 w-4" />{locating ? (fix ? `Improving, ±${Math.round(fix.accuracy)} m` : "Finding you…") : "Use my current location"}</Button>
+           <Field label={`Allowed radius: ${form.radius_m} m`}>
+             <input type="range" min={20} max={2000} step={10} value={Math.min(form.radius_m, 2000)} className="w-full accent-brand-600" onChange={(e) => set({ radius_m: Number(e.target.value) })} />
+             <Input type="number" min={20} max={5000} aria-label="Radius in metres" value={form.radius_m} onChange={(e) => set({ radius_m: Number(e.target.value) })} />
+diff --git a/frontend/src/pages/portal/MarkAttendance.tsx b/frontend/src/pages/portal/MarkAttendance.tsx
+index 6c684b4..1607a9f 100644
+--- a/frontend/src/pages/portal/MarkAttendance.tsx
++++ b/frontend/src/pages/portal/MarkAttendance.tsx
+@@ -112,7 +112,7 @@ export default function MarkAttendance() {
+ 
+   // Once the preview has a verdict, submit even a bad one so the server explains and logs the
+   // rejection. Weak GPS is the exception: it usually improves within a few seconds.
+-  const locationReady = !needsLocation || Boolean(geo && (geo.ok || geo.code !== "GPS_ACCURACY"));
++  const locationReady = !needsLocation || Boolean(geo && (geo.ok ? location.settled : location.settled && geo.code !== "GPS_ACCURACY"));
+   const locationBlocked = needsLocation && Boolean(location.error && !fix);
+ 
+   // Checked in but not out: the same camera flow closes the day. A retake repeats a flagged step.
+@@ -120,7 +120,8 @@ export default function MarkAttendance() {
+   const retakingIn = retake === "in" && Boolean(current?.can_retake_check_in);
+   const retakingOut = retake === "out" && Boolean(current?.can_retake_check_out);
+   const leaving = retakingOut || (!retakingIn && Boolean(current?.check_in_at && !current.check_out_at));
+-  const flagged = needsLocation && Boolean(geo && !geo.ok && geo.allowed);
++  const flagged = needsLocation && location.settled && Boolean(geo && !geo.ok && geo.allowed);
++  const refining = needsLocation && Boolean(fix) && !location.settled;
+ 
+   const submit = useCallback(async () => {
+     if (sending.current) return;
+@@ -228,12 +229,19 @@ export default function MarkAttendance() {
+               <Chip icon={ScanFace} state={faceState} label="Face detection" detail={faceState === "ok" ? "Face captured" : guide.guidance?.faces === 1 ? "Face found" : "Looking for your face"} />
+               {needsLocation ? (
+                 <Chip icon={MapPin} label="Campus geofence"
+-                  state={geo?.ok ? "ok" : flagged ? "warn" : locationBlocked || (geo && !geo.ok && !geo.allowed) ? "bad" : "wait"}
++                  state={refining ? "wait" : geo?.ok ? "ok" : flagged ? "warn" : locationBlocked || (geo && !geo.ok && !geo.allowed) ? "bad" : "wait"}
+                   detail={locationBlocked ? location.error
+                     : !fix ? "Getting your location…"
++                    : geo?.code === "GPS_ACCURACY" ? `Position too rough to verify, ±${Math.round(fix.accuracy)} m`
+                     : geo?.distance_m != null ? `${geo.ok ? "Inside" : flagged ? "Outside" : "Not verified"}: ${Math.round(geo.distance_m)} m from college, accurate to ${Math.round(fix.accuracy)} m`
+                     : geo?.message ?? "Checking…"} />
+               ) : <Badge>Location restriction is off</Badge>}
++              {fix && needsLocation && phase === "live" && (
++                <div className="flex items-center justify-between gap-3 text-xs text-slate-500">
++                  <span>{fix.accuracy > 500 ? "This device only gives a rough position. Use a phone with location set to precise." : refining ? `Getting a sharper fix, now ±${Math.round(fix.accuracy)} m` : `Position accurate to ±${Math.round(fix.accuracy)} m`}</span>
++                  <button type="button" className="shrink-0 font-semibold text-brand-600" onClick={() => { setGeo(null); location.start(); }}>Refresh</button>
++                </div>
++              )}
+               {geo && !geo.ok && !geo.allowed && <p className="text-sm text-rose-700">{geo.message}</p>}
+               {flagged && <p role="status" className="rounded-2xl border border-amber-200 bg-amber-50 p-3 text-sm font-medium text-amber-800">{geo!.message} You can still record it. It will be marked as outside campus and you can retake it today.</p>}
+               {phase === "sending" ? (
+@@ -244,8 +252,8 @@ export default function MarkAttendance() {
+                   {locationBlocked && !camera.error && <Button variant="outline" className="w-full" onClick={submit}>Submit without location</Button>}
+                 </>
+               ) : (
+-                <Button size="lg" variant={guide.unavailable || flagged ? "primary" : "outline"} className="w-full" disabled={!camera.ready || (needsLocation && !fix)} onClick={submit}>
+-                  <Camera className="h-5 w-5" />{flagged ? "Record from outside campus" : "Capture now"}
++                <Button size="lg" variant={guide.unavailable || flagged ? "primary" : "outline"} className="w-full" disabled={!camera.ready || (needsLocation && (!fix || refining))} onClick={submit}>
++                  <Camera className="h-5 w-5" />{refining ? "Improving location…" : flagged ? "Record from outside campus" : "Capture now"}
+                 </Button>
+               )}
+               <Button variant="ghost" className="w-full" disabled={phase === "sending"} onClick={() => { camera.stop(); location.stop(); setPhase("intro"); }}>Cancel</Button>
+diff --git a/migrations/versions/0004_notifications.py b/migrations/versions/0004_notifications.py
+new file mode 100644
+index 0000000..47fad26
+--- /dev/null
++++ b/migrations/versions/0004_notifications.py
+@@ -0,0 +1,42 @@
++"""in-app and push notifications
++
++Revision ID: 0004
++Revises: 0003
++"""
++
++from alembic import op
++import sqlalchemy as sa
++
++revision = "0004"
++down_revision = "0003"
++branch_labels = None
++depends_on = None
++
++
++def _user():
++    return sa.Column("user_id", sa.Integer(), sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
++
++
++def upgrade() -> None:
++    op.create_table(
++        "notifications", sa.Column("id", sa.Integer(), primary_key=True), _user(),
++        sa.Column("at", sa.DateTime(), nullable=False),
++        sa.Column("title", sa.String(120), nullable=False),
++        sa.Column("body", sa.String(300), nullable=False),
++        sa.Column("url", sa.String(120), nullable=False),
++        sa.Column("read_at", sa.DateTime()),
++    )
++    op.create_index("ix_notifications_user_id", "notifications", ["user_id"])
++    op.create_table(
++        "push_subscriptions", sa.Column("id", sa.Integer(), primary_key=True), _user(),
++        sa.Column("endpoint", sa.String(600), nullable=False, unique=True),
++        sa.Column("p256dh", sa.String(200), nullable=False),
++        sa.Column("auth", sa.String(100), nullable=False),
++        sa.Column("created_at", sa.DateTime(), nullable=False),
++    )
++    op.create_index("ix_push_subscriptions_user_id", "push_subscriptions", ["user_id"])
++
++
++def downgrade() -> None:
++    op.drop_table("push_subscriptions")
++    op.drop_table("notifications")
+diff --git a/requirements.txt b/requirements.txt
+index ee4f277..677116c 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -26,6 +26,7 @@ pydantic>=2.7,<3
+ PyJWT>=2.8,<3
+ argon2-cffi>=23.1
+ tzdata>=2024.1               # Asia/Kolkata on Windows
++pywebpush>=2.0,<3            # phone and desktop alerts
+ 
+ # Testing.
+ pytest>=7.4,<9
+diff --git a/tests/test_college_api.py b/tests/test_college_api.py
+index fbe92d0..879044d 100644
+--- a/tests/test_college_api.py
++++ b/tests/test_college_api.py
+@@ -650,3 +650,39 @@ def test_outside_list_is_limited_by_role(api_):
+     assert "latitude" not in mine[0] and "position" not in mine[0]
+     api_.member(code="S009")
+     assert api_.get("/api/attendance/outside", api_.sign_in_member("S009")).status_code == 403
++
++
++def test_notifications_reach_the_right_people(api_):
++    cs = api_.post("/api/departments", json={"code": "CS", "name": "Computer Science"}).json()
++    user = api_.member(code="S001", department_id=cs["id"])
++    api_.enroll(user["id"], 1)
++    student = api_.sign_in_member("S001")
++    api_.member("faculty", "F001", department_id=cs["id"])
++    api_.member("faculty", "F002")
++    same, other = api_.sign_in_member("F001"), api_.sign_in_member("F002")
++    assert api_.mark(student, 1, position=north_of_campus(900)).status_code == 201
++    mine = api_.get("/api/notifications", student).json()
++    assert mine["unread"] == 1 and mine["items"][0]["url"] == "/student/attendance"
++    assert api_.get("/api/notifications", same).json()["items"][0]["title"] == "Outside campus"
++    assert api_.get("/api/notifications", other).json()["items"] == []
++    assert api_.get("/api/notifications").json()["items"][0]["url"] == "/admin/outside"
++    assert api_.post("/api/notifications/read", student).json() == {"unread": 0}
++    assert api_.get("/api/notifications").json()["unread"] == 1  # reading is per person
++
++
++def test_push_subscription_only_accepts_browser_services(api_, monkeypatch):
++    from app.college import push
++
++    sent = []
++    monkeypatch.setattr(push, "webpush", lambda sub, data, **kwargs: sent.append(sub["endpoint"]))
++    _, auth = api_.ready_student()
++    body = {"endpoint": "https://fcm.googleapis.com/fcm/send/abc", "keys": {"p256dh": "x" * 40, "auth": "y" * 16}}
++    for bad in ("http://fcm.googleapis.com/x", "https://127.0.0.1/x", "https://evil.example/x",
++                "https://fcm.googleapis.com.evil.example/x"):
++        refused = api_.post("/api/notifications/subscribe", auth, json={**body, "endpoint": bad})
++        assert refused.json()["code"] == "PUSH_UNSUPPORTED", bad
++    assert api_.post("/api/notifications/subscribe", auth, json=body).status_code == 200
++    assert len(api_.get("/api/notifications/push-key", auth).json()["key"]) > 80
++    assert api_.mark(auth, 1).status_code == 201
++    api_.client.app.state.notifier.pool.shutdown(wait=True)
++    assert sent == [body["endpoint"]]

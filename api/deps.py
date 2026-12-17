@@ -4,11 +4,16 @@ detector/embedder/RecognitionEngine singletons created at server startup.
 
 from __future__ import annotations
 
+import hmac
 from dataclasses import dataclass
 
 from fastapi import Header, HTTPException, Request, status
 
+from api.security import authenticate
 from app import config
+from app.college import settings as college_settings
+from app.college.core import AppError
+from app.college.models import ADMIN
 from app.face.detector import FaceDetector
 from app.face.embedder import FaceEmbedder
 from app.face.recognition import RecognitionEngine
@@ -31,14 +36,21 @@ def get_state(request: Request) -> AppState:
     return request.app.state.frs  # type: ignore[no-any-return]
 
 
-def verify_api_key(x_api_key: str | None = Header(default=None, alias="X-API-Key")) -> None:
-    """Reject the request if FRS_API_KEY is configured and doesn't match.
+def verify_api_key(request: Request, x_api_key: str | None = Header(default=None, alias="X-API-Key")) -> None:
+    """Guard the original person/recognition routes.
 
-    When config.API_KEY is empty (the default), auth is disabled -- fine for
-    local development, but set FRS_API_KEY before exposing this API beyond
-    localhost. See README.md "Web + Mobile API" for details.
+    They can add, delete and identify faces, so they need either the
+    FRS_API_KEY header or a signed-in administrator. FRS_LEGACY_API_OPEN=1
+    restores the old no-auth behaviour for isolated development.
     """
-    if not config.API_KEY:
+    if config.API_KEY and x_api_key and hmac.compare_digest(x_api_key.encode(), config.API_KEY.encode()):
         return
-    if x_api_key != config.API_KEY:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or missing API key.")
+    if college_settings.LEGACY_API_OPEN and not config.API_KEY:
+        return
+    try:
+        with request.app.state.sessions() as db:
+            user = authenticate(request, db)
+    except (AppError, AttributeError):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or missing API key.") from None
+    if user.role != ADMIN or user.must_change_password:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Administrator access required.")

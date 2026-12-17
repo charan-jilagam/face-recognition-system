@@ -33,3 +33,11 @@ Thumbs.db
 
 # Output artifacts from recognize_image.py --save-output
 *.annotated.jpg
+
+# College attendance web app
+frontend/node_modules/
+frontend/dist/
+data/.jwt_secret
+.env
+data/*.sqlite3-wal
+data/*.sqlite3-shm

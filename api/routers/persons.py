@@ -24,6 +24,8 @@ from api.schemas import (
     PersonResponse,
 )
 from app import config
+from app.college.people import CODE_RE
+from app.database.db import DatabaseError
 from app.database.models import (
     delete_embedding as db_delete_embedding,
     delete_person as db_delete_person,
@@ -80,6 +82,9 @@ async def enroll_person(
     if not files:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "At least one image file is required.")
 
+    if not CODE_RE.match(person_code):  # it becomes a directory name below
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "person_code may use letters, digits, '-' and '_' only.")
+
     person = get_or_create_person(person_code=person_code, name=name, db_path=state.engine.db_path)
     person_dir = config.FACES_DIR / person_code
     person_dir.mkdir(parents=True, exist_ok=True)
@@ -128,7 +133,13 @@ async def enroll_person(
 
 @router.delete("/persons/{person_id}", response_model=MessageResponse)
 def delete_person(person_id: int, state: AppState = Depends(get_state)) -> MessageResponse:
-    deleted = db_delete_person(person_id, state.engine.db_path)
+    try:
+        deleted = db_delete_person(person_id, state.engine.db_path)
+    except DatabaseError:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "This person has an attendance account. Deactivate it or delete only the face data.",
+        ) from None
     if not deleted:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"No person with id {person_id}.")
     state.engine.refresh_gallery()

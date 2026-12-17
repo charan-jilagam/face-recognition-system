@@ -7,6 +7,10 @@ represented as 512-d ArcFace ONNX embeddings, run directly through
 ONNX Runtime and matched against a SQLite-backed gallery using cosine
 similarity.
 
+> **College attendance web app:** the engine described below now powers a
+> role-based, geofenced, mobile-responsive attendance application. See
+> [College Attendance Web Application](#college-attendance-web-application).
+
 ## 1. Project overview
 
 - **Enrollment**: register a person from a handful of images (front, angled,
@@ -553,3 +557,185 @@ serialization, cosine similarity, threshold/aggregation matching logic,
 image quality checks, and the enrollment pipeline -- all using stub
 detectors/embedders and synthetic embeddings, so it runs quickly without
 downloading or loading the real ONNX models.
+
+## CampusPresence: College Attendance Web Application
+
+FastAPI + SQLite backend (this repository) with a React + Vite + TypeScript
+client in `frontend/`. Face detection and recognition use the existing
+SCRFD + ArcFace engine; no second recognition library is involved.
+
+### Setup
+
+```bash
+git lfs pull                        # real ONNX models (or see section 7)
+python -m venv venv && source venv/bin/activate     # Windows: venv\Scripts\activate
+pip install -r requirements.txt
+python scripts/create_admin.py --code ADMIN01 --name "Your Name" --email you@college.edu
+
+cd frontend && npm ci && npm run build && cd ..     # Node 20.19+ or 22.12+
+uvicorn api.main:app --host 0.0.0.0 --port 8000
+```
+
+Open <http://localhost:8000>. There is no default account. Database migrations
+run automatically at startup (manual: `alembic upgrade head`, after the face
+tables exist). Back up `data/` before upgrading an existing installation.
+
+For frontend development run `npm run dev` in `frontend/`; `/api` is proxied
+to `http://127.0.0.1:8000` (override with `VITE_API_TARGET`).
+
+### First-time configuration (as administrator)
+
+1. **Location & Geofence**: set the college position and radius. Attendance is
+   refused until this is saved.
+2. **Settings**: opening, late and closing times, weekly off days, holidays,
+   GPS accuracy limit, face match threshold and retention periods.
+3. **Departments**, then **Students / Faculty / Staff** (add one by one or
+   import CSV; imported accounts get temporary passwords).
+4. **Face Enrollment**: record consent, then capture 3 to 8 views.
+
+### Email with Brevo
+
+Copy `.env.example` to `.env`, then set `BREVO_API_KEY`, `EMAIL_FROM` (a sender
+verified in Brevo) and `APP_URL` (used for links in emails). Restart the server
+and use **Settings > Send test email**. `.env` is ignored by Git; never commit it.
+Real environment variables override values in the file.
+
+Emails are sent for check-in, check-out, manual attendance, new leave requests
+(to administrators), leave decisions and password reset codes. They go out in
+the background, so a mail failure never blocks attendance. Delivery status is
+listed under Settings. Without a key, messages are recorded as skipped.
+
+### Outside campus and retake
+
+With **Settings > Accept attendance from outside campus** on (the default), a
+check-in or check-out made off campus, or with GPS too weak to confirm the
+position, is recorded and flagged. The face must still match and location must
+be turned on. The member can retake a flagged step the same day; a retake uses
+the new time, so a late retake can turn Present into Late. Records verified on
+campus cannot be retaken. An administrator's correction clears the flag.
+
+Administrators see every flagged record under **Outside campus**. Faculty see
+flagged students of their own department. Turn the setting off to reject
+off-campus attendance instead.
+
+### Google Maps
+
+Set `GOOGLE_MAPS_API_KEY` in `.env` (enable the *Maps JavaScript API*) and
+restart. Browsers can read a maps key, so restrict it in Google Cloud to your
+site's address. Without a key, or if Google rejects it, OpenStreetMap is used.
+
+### Notifications
+
+The bell in the header lists check-ins, check-outs, corrections and leave
+updates. Outside-campus records also alert administrators and the faculty of the
+student's department.
+
+To receive alerts while the app is closed, open the bell and choose **Turn on
+alerts on this device**. This uses Web Push:
+
+- it needs HTTPS (or `localhost`) and `pywebpush` (in `requirements.txt`);
+- on iPhone, first add the site to the Home Screen;
+- the signing key is created at `data/vapid_private.pem`. Keep it private; if it
+  is replaced, devices have to turn alerts on again;
+- the server must be able to reach the browser vendors' push services.
+
+Signing out turns alerts off for that device.
+
+### Location accuracy
+
+Check-in waits for a fix within 25 m, or for 12 seconds, and keeps the best
+reading. Software cannot improve what the device reports: laptops and desktops
+without GPS can be out by kilometres. Use a phone with precise location allowed.
+
+### Daily use
+
+- **Check out:** the same camera and location check as check-in. The record
+  keeps login, logout and total time.
+- **Manual attendance:** Attendance > Add attendance. A reason is required and
+  the entry is audit-logged and emailed to the member.
+- **Leave:** members apply under Leave (in the menu); administrators approve or
+  reject under Leave requests. Approved days are not counted as absences.
+- **Forgot password:** a 6-digit code is emailed to the address on the account.
+- **Themes:** light and dark, switched from the top bar.
+
+### Location while on duty
+
+For faculty and staff only, and only after they agree. Positions are recorded
+between login and logout **while the app is open on their device**: web
+browsers cannot track location in the background or with the screen locked.
+Administrators see current positions under Live location and the day's trail
+from the attendance table. Tracking can be turned off in Settings, consent can
+be withdrawn, and positions are purged with the retention schedule. Tell staff
+about this in your published privacy notice before enabling it.
+
+### Phones need HTTPS
+
+Browsers give camera and location access only to `https://` pages (or
+`localhost`). Opening `http://192.168.x.x:8000` on a phone will not work. Put
+the app behind a TLS reverse proxy or tunnel, or pass a certificate the phone
+trusts:
+
+```bash
+uvicorn api.main:app --host 0.0.0.0 --port 8443 --ssl-keyfile key.pem --ssl-certfile cert.pem
+```
+
+Behind a proxy, set `FRS_COOKIE_SECURE=1` and run uvicorn with
+`--proxy-headers --forwarded-allow-ips=<proxy address>` so that rate limits and
+logs see the real client address.
+
+### Environment variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `FRS_JWT_SECRET` | generated in `data/.jwt_secret` | Session signing key, 32+ characters |
+| `FRS_SESSION_MINUTES` | `480` | Session lifetime |
+| `FRS_COOKIE_SECURE` | `auto` | `1` forces HTTPS-only cookies |
+| `FRS_MAX_UPLOAD_BYTES` | 5 MB | Largest accepted image |
+| `FRS_API_KEY` | unset | Key for the original `/api/persons` and `/api/recognize` routes |
+| `FRS_LEGACY_API_OPEN` | unset | `1` restores anonymous access to those routes when no key is set |
+
+**Behaviour change:** `/api/persons` and `/api/recognize` were open when no API
+key was configured. They now need a signed-in administrator or a valid
+`X-API-Key`.
+
+### How attendance is verified
+
+The server, never the browser, decides: active account, not already marked,
+within opening hours, image not submitted before, GPS accuracy within the
+limit, inside the geofence (Haversine; see Outside campus below), and exactly one face matching *the
+signed-in person's own* templates. One record per person per day is enforced by
+a database constraint. Failed attempts are logged separately and never count as
+attendance. Manual corrections require a reason and are audit-logged with the
+old and new values. Times are Asia/Kolkata.
+
+### Privacy and retention
+
+Face templates are biometric personal data. The web app stores embeddings only
+(no photos), records consent at enrollment, never returns embeddings or image
+paths through the API, lets an administrator delete a person's face data, and
+erases it after a configurable period of account inactivity. The original CLI
+and `/api/persons` enrollment still keep image files under `data/faces/`.
+Encrypt the disk holding `data/`. Meeting India's DPDP obligations also needs
+organisational work: a published notice, a consent withdrawal process, a
+grievance contact and breach handling.
+
+### Limitations
+
+- **No liveness detection.** A photograph or screen held to the camera may pass.
+  Supervise check-in or add anti-spoofing before relying on it.
+- **Browser location can be faked** by a determined user. The geofence is a
+  deterrent, not proof of presence.
+- The default match threshold (0.50) should be calibrated on your own people
+  and cameras (section 12).
+- Rate limits are kept in memory, so run a single server process.
+- No SMS. Email needs a Brevo account; without it, administrators pass one-time
+  reset links to users.
+- A location trail has gaps whenever the app is closed.
+- Without a Google key, map tiles come from OpenStreetMap; follow its usage policy.
+
+### Tests
+
+```bash
+pytest
+cd frontend && npm test && npm run build
+```
