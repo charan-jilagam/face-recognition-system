@@ -686,3 +686,21 @@ def test_push_subscription_only_accepts_browser_services(api_, monkeypatch):
     assert api_.mark(auth, 1).status_code == 201
     api_.client.app.state.notifier.pool.shutdown(wait=True)
     assert sent == [body["endpoint"]]
+
+
+def test_app_works_behind_a_path_prefix():
+    """The IIS rule forwards /face-recognition/... unchanged; the app must still answer."""
+    import api.main
+
+    sent: list[str] = []
+
+    async def inner(scope, receive, send):
+        sent.append(scope["path"])
+
+    wrapped = api.main.StripPathPrefix(inner, "/face-recognition")
+    import asyncio
+
+    for path, expected in (("/face-recognition/api/health", "/api/health"), ("/face-recognition", "/"),
+                           ("/face-recognition-other/x", "/face-recognition-other/x"), ("/api/health", "/api/health")):
+        asyncio.run(wrapped({"type": "http", "path": path}, None, None))
+        assert sent.pop() == expected

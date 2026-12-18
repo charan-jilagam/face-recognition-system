@@ -11,7 +11,7 @@ const keyBytes = (key: string) =>
 
 export async function enablePush(): Promise<void> {
   if ((await Notification.requestPermission()) !== "granted") throw new Error("Notifications are blocked for this site in your browser settings.");
-  await navigator.serviceWorker.register("/sw.js");
+  await navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js`);
   const registration = await navigator.serviceWorker.ready;
   const { key } = await get<{ key: string }>("/notifications/push-key");
   const subscription = (await registration.pushManager.getSubscription())

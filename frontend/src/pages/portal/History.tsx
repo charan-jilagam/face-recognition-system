@@ -4,7 +4,7 @@ import { useMemo, useState } from "react";
 import { Badge, Button, buttonClass, ErrorState, PageHeader, StatusBadge } from "@/components/ui";
 import { DataTable } from "@/components/ui/DataTable";
 import { MonthPicker } from "@/components/ui/widgets";
-import { get } from "@/lib/api";
+import { get, apiBase } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import type { DayEntry, History } from "@/lib/types";
 import { useQuery } from "@/lib/useQuery";
@@ -31,7 +31,7 @@ export default function HistoryPage() {
       <PageHeader title="My attendance" subtitle={`${user!.name}, ${user!.code}`}
         actions={<>
           <MonthPicker month={month} onChange={setMonth} />
-          <a className={buttonClass({ variant: "outline" })} href={`/api/attendance/history?month=${month}&format=csv`}><Download className="h-4 w-4" />CSV</a>
+          <a className={buttonClass({ variant: "outline" })} href={`${apiBase}/attendance/history?month=${month}&format=csv`}><Download className="h-4 w-4" />CSV</a>
           <Button variant="outline" onClick={() => window.print()}><Printer className="h-4 w-4" />Print</Button>
         </>} />
       {error ? <ErrorState message={error} onRetry={reload} /> : (

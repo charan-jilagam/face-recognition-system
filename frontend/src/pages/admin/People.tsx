@@ -6,7 +6,7 @@ import { toast } from "sonner";
 import { ImportDialog, MemberForm, SecretDialog, type Kind } from "@/components/MemberDialogs";
 import { Avatar, Badge, Button, buttonClass, ConfirmDialog, ErrorState, Input, Modal, PageHeader, Select } from "@/components/ui";
 import { DataTable } from "@/components/ui/DataTable";
-import { api, errorMessage, get } from "@/lib/api";
+import { api, errorMessage, get, apiBase } from "@/lib/api";
 import { useDepartments } from "@/lib/options";
 import type { Member, Page } from "@/lib/types";
 import { useQuery } from "@/lib/useQuery";
@@ -14,7 +14,7 @@ import { formatDate } from "@/lib/utils";
 
 const TITLES: Record<Kind, string> = { students: "Students", faculty: "Faculty", staff: "Non-Teaching Staff" };
 
-export const resetLink = (token: string) => `${window.location.origin}/reset-password#${token}`;
+export const resetLink = (token: string) => `${window.location.origin}${import.meta.env.BASE_URL.replace(/\/$/, "")}/reset-password#${token}`;
 
 export default function People({ kind }: { kind: Kind }) {
   const [q, setQ] = useState("");
@@ -92,7 +92,7 @@ export default function People({ kind }: { kind: Kind }) {
     <>
       <PageHeader title={TITLES[kind]} subtitle="Search, manage and enrol members" actions={<>
         <Button variant="outline" onClick={() => setImporting(true)}><Upload className="h-4 w-4" />Import</Button>
-        <a className={buttonClass({ variant: "outline" })} href={`/api/${kind}/export?${exportParams}`}><Download className="h-4 w-4" />Export</a>
+        <a className={buttonClass({ variant: "outline" })} href={`${apiBase}/${kind}/export?${exportParams}`}><Download className="h-4 w-4" />Export</a>
         <Button onClick={() => setEditing(null)}><Plus className="h-4 w-4" />Add</Button>
       </>} />
       <div className="mb-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">

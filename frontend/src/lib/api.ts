@@ -8,8 +8,10 @@ export interface ApiErrorBody {
   results?: { angle: string; status: string; reason: string | null }[];
 }
 
+export const apiBase = `${import.meta.env.BASE_URL}api`;
+
 export const api = axios.create({
-  baseURL: "/api",
+  baseURL: apiBase,
   timeout: 45000,
   // The session is an httpOnly cookie; this header is the CSRF check.
   headers: { "X-Requested-With": "XMLHttpRequest" },

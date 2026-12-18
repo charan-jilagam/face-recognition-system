@@ -1,0 +1,671 @@
+diff --git a/.env.example b/.env.example
+index f806f50..a0cb502 100644
+--- a/.env.example
++++ b/.env.example
+@@ -14,3 +14,6 @@ FRS_JWT_SECRET=
+ # Google Maps (Maps JavaScript API). Restrict the key to your site's address in
+ # Google Cloud; browsers can always read a maps key. Empty = OpenStreetMap.
+ GOOGLE_MAPS_API_KEY=
++
++# Only when a proxy publishes the app under a path, e.g. IIS at /face-recognition
++# FRS_PATH_PREFIX=/face-recognition
+diff --git a/README.md b/README.md
+index 03cc07d..792388e 100644
+--- a/README.md
++++ b/README.md
+@@ -647,6 +647,50 @@ Check-in waits for a fix within 25 m, or for 12 seconds, and keeps the best
+ reading. Software cannot improve what the device reports: laptops and desktops
+ without GPS can be out by kilometres. Use a phone with precise location allowed.
+ 
++### Windows server behind IIS (path `/face-recognition`)
++
++`deploy/iis/web.config` forwards `https://cvvrsrailway-api.sconexsoft.com/face-recognition/...`
++to the app on port 8000. On the server:
++
++1. Install the IIS *URL Rewrite* module and *Application Request Routing*, then
++   tick **Enable proxy** in ARR's Server Proxy Settings.
++2. Copy `deploy/iis/web.config` into the site's root folder.
++3. Build the frontend for that path:
++   `cd frontend && set VITE_BASE=/face-recognition/ && npm ci && npm run build`
++4. Put this in `.env` on the server, then start the app:
++
++```
++FRS_PATH_PREFIX=/face-recognition
++FRS_COOKIE_SECURE=1
++APP_URL=https://cvvrsrailway-api.sconexsoft.com/face-recognition
++```
++
++```
++uvicorn api.main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips=*
++```
++
++IIS must pass the real visitor address on (ARR does this by default), otherwise
++every visitor shares one rate limit. Alerts and the service worker work under
++the path too, because the site is built with `VITE_BASE`.
++
++Open `https://cvvrsrailway-api.sconexsoft.com/face-recognition/`. Allow port 8000
++in the Windows firewall only for the IIS machine if it is a different host.
++
++### Demo data
++
++```
++python scripts/seed_demo.py                       # 25 made-up members, 31 days of attendance, leave requests
++python scripts/seed_demo.py --password "Your-Pass-1"
++python scripts/seed_demo.py --remove              # deletes only the DEMO- accounts and their records
++```
++
++Sign in with `DEMO-A01` (admin), `DEMO-F01` (faculty), `DEMO-T01` (staff) or
++`DEMO-S01` (student); the default password is `Demo@12345`. Names and emails are
++fictional (`example.edu`) and no face images are created, so demo members show in
++lists and reports but cannot use the camera until a face is enrolled. Anyone who
++knows the default password can sign in, so change it with `--password` on a
++public server and run `--remove` before real use.
++
+ ### Daily use
+ 
+ - **Check out:** the same camera and location check as check-in. The record
+diff --git a/api/main.py b/api/main.py
+index 7b538b7..57c8240 100644
+--- a/api/main.py
++++ b/api/main.py
+@@ -19,6 +19,7 @@ from app.college.envfile import load_env_file
+ load_env_file()  # before anything reads the environment
+ 
+ import logging
++import os
+ from contextlib import asynccontextmanager
+ from pathlib import Path
+ 
+@@ -84,13 +85,34 @@ async def lifespan(app: FastAPI):
+     logger.info("Shutting down.")
+ 
+ 
++class StripPathPrefix:
++    """Lets the app sit behind a proxy that forwards /<prefix>/... unchanged."""
++
++    def __init__(self, app, prefix: str = ""):
++        self.inner = app
++        self.prefix = "/" + prefix.strip("/") if prefix.strip("/") else ""
++
++    async def __call__(self, scope, receive, send):
++        if self.prefix and scope["type"] in ("http", "websocket"):
++            path = scope["path"]
++            if path == self.prefix or path.startswith(self.prefix + "/"):
++                scope = {**scope, "path": path[len(self.prefix):] or "/"}
++                if "raw_path" in scope and scope["raw_path"]:
++                    scope["raw_path"] = scope["raw_path"][len(self.prefix.encode()):] or b"/"
++        await self.inner(scope, receive, send)
++
++
+ app = FastAPI(
+     title="College Face Attendance API",
+     description="Local, CPU-only, embedding-based face recognition (SCRFD + ArcFace ONNX + SQLite).",
+     version="1.0.0",
+     lifespan=lifespan,
++    # Set when a proxy publishes the app under a path (see README, IIS). Requests
++    # with or without the prefix are both served.
++    root_path=os.environ.get("FRS_PATH_PREFIX", "").strip().rstrip("/"),
+ )
+ 
++app.add_middleware(StripPathPrefix, prefix=os.environ.get("FRS_PATH_PREFIX", ""))
+ app.add_middleware(
+     CORSMiddleware,
+     allow_origins=config.CORS_ORIGINS,
+@@ -130,16 +152,16 @@ for college_router in (auth.router, *people.routers, face.router, attendance.rou
+ if FRONTEND_DIR.exists():
+     # Built React app: real files are served as-is, every other path returns
+     # index.html so client-side routes survive a page reload.
+-    app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIR / "assets")), name="assets")
+-
+     @app.get("/{path:path}", include_in_schema=False)
+     def spa(path: str) -> FileResponse:
+         if path == "api" or path.startswith("api/"):
+             raise AppError(404, "NOT_FOUND", "Unknown API route.")
+         candidate = (FRONTEND_DIR / path).resolve()
+         if path and candidate.is_file() and FRONTEND_DIR.resolve() in candidate.parents:
+-            return FileResponse(candidate)
++            headers = {"Cache-Control": "public, max-age=31536000, immutable"} if path.startswith("assets/") else None
++            return FileResponse(candidate, headers=headers)
+         return FileResponse(FRONTEND_DIR / "index.html")
+ 
+ elif WEB_DIR.exists():
+     app.mount("/", StaticFiles(directory=str(WEB_DIR), html=True), name="web")
++
+diff --git a/deploy/iis/web.config b/deploy/iis/web.config
+new file mode 100644
+index 0000000..5a61929
+--- /dev/null
++++ b/deploy/iis/web.config
+@@ -0,0 +1,21 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!--
++  Put this file in the root folder of the IIS site for
++  https://cvvrsrailway-api.sconexsoft.com/
++
++  Needs the IIS "URL Rewrite" module and "Application Request Routing" (ARR)
++  with Enable proxy ticked (IIS Manager > server > Application Request Routing
++  Cache > Server Proxy Settings). Without ARR the rule returns an error.
++-->
++<configuration>
++  <system.webServer>
++    <rewrite>
++      <rules>
++        <rule name="rewrite to 8000">
++          <match url="^face-recognition/(.*)$" />
++          <action type="Rewrite" url="http://185.193.19.156:8000/face-recognition/{R:1}" />
++        </rule>
++      </rules>
++    </rewrite>
++  </system.webServer>
++</configuration>
+diff --git a/frontend/public/manifest.webmanifest b/frontend/public/manifest.webmanifest
+index e34a71b..5443c32 100644
+--- a/frontend/public/manifest.webmanifest
++++ b/frontend/public/manifest.webmanifest
+@@ -1,9 +1,9 @@
+ {
+   "name": "CampusPresence",
+   "short_name": "Presence",
+-  "start_url": "/",
++  "start_url": "./",
+   "display": "standalone",
+   "background_color": "#f3f6fc",
+   "theme_color": "#2456e6",
+-  "icons": [{ "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" }]
++  "icons": [{ "src": "icon-192.png", "sizes": "192x192", "type": "image/png" }]
+ }
+diff --git a/frontend/public/sw.js b/frontend/public/sw.js
+index 2d1df9a..04b6d4a 100644
+--- a/frontend/public/sw.js
++++ b/frontend/public/sw.js
+@@ -3,13 +3,13 @@ self.addEventListener("push", (event) => {
+   let message = {};
+   try { message = event.data.json(); } catch { /* a push with no readable body */ }
+   event.waitUntil(self.registration.showNotification(message.title || "CampusPresence", {
+-    body: message.body || "", icon: "/icon-192.png", data: { url: message.url || "/" },
++    body: message.body || "", icon: "icon-192.png", data: { url: message.url || "/" },
+   }));
+ });
+ 
+ self.addEventListener("notificationclick", (event) => {
+   event.notification.close();
+-  const url = new URL(event.notification.data?.url || "/", self.location.origin).href;
++  const url = new URL("." + (event.notification.data?.url || "/"), self.registration.scope).href;
+   event.waitUntil(clients.matchAll({ type: "window", includeUncontrolled: true }).then(async (open) => {
+     const window = open[0];
+     if (!window) return clients.openWindow(url);
+diff --git a/frontend/src/components/MemberDialogs.tsx b/frontend/src/components/MemberDialogs.tsx
+index 22b26e8..fc50806 100644
+--- a/frontend/src/components/MemberDialogs.tsx
++++ b/frontend/src/components/MemberDialogs.tsx
+@@ -5,7 +5,7 @@ import { useForm } from "react-hook-form";
+ import { toast } from "sonner";
+ import { z } from "zod";
+ import { Button, buttonClass, Field, Input, Modal, Select } from "@/components/ui";
+-import { api, errorMessage, get } from "@/lib/api";
++import { api, errorMessage, get, apiBase } from "@/lib/api";
+ import { useDepartments } from "@/lib/options";
+ import type { Member } from "@/lib/types";
+ import { useQuery } from "@/lib/useQuery";
+@@ -143,7 +143,7 @@ export function ImportDialog({ kind, onDone, onClose }: { kind: Kind; onDone: ()
+     <Modal open onClose={onClose} title="Import from CSV" description="Use the template. department_code must match an existing department.">
+       {!result ? (
+         <div className="space-y-3">
+-          <a className={buttonClass({ variant: "outline" })} href={`/api/${kind}/import-template`}><Download className="h-4 w-4" />Download template</a>
++          <a className={buttonClass({ variant: "outline" })} href={`${apiBase}/${kind}/import-template`}><Download className="h-4 w-4" />Download template</a>
+           <label className="flex cursor-pointer flex-col items-center gap-2 rounded-2xl border-2 border-dashed border-slate-200 p-8 text-sm font-semibold text-slate-600 hover:border-brand-500">
+             <Upload className="h-7 w-7 text-brand-600" />{busy ? "Importing…" : "Choose a CSV file (1 MB max)"}
+             <input type="file" accept=".csv,text/csv" className="sr-only" disabled={busy} onChange={(e) => upload(e.target.files?.[0])} />
+diff --git a/frontend/src/lib/api.ts b/frontend/src/lib/api.ts
+index c8a8325..e66c2d5 100644
+--- a/frontend/src/lib/api.ts
++++ b/frontend/src/lib/api.ts
+@@ -8,8 +8,10 @@ export interface ApiErrorBody {
+   results?: { angle: string; status: string; reason: string | null }[];
+ }
+ 
++export const apiBase = `${import.meta.env.BASE_URL}api`;
++
+ export const api = axios.create({
+-  baseURL: "/api",
++  baseURL: apiBase,
+   timeout: 45000,
+   // The session is an httpOnly cookie; this header is the CSRF check.
+   headers: { "X-Requested-With": "XMLHttpRequest" },
+diff --git a/frontend/src/lib/push.ts b/frontend/src/lib/push.ts
+index 58b1874..efdbb1e 100644
+--- a/frontend/src/lib/push.ts
++++ b/frontend/src/lib/push.ts
+@@ -11,7 +11,7 @@ const keyBytes = (key: string) =>
+ 
+ export async function enablePush(): Promise<void> {
+   if ((await Notification.requestPermission()) !== "granted") throw new Error("Notifications are blocked for this site in your browser settings.");
+-  await navigator.serviceWorker.register("/sw.js");
++  await navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js`);
+   const registration = await navigator.serviceWorker.ready;
+   const { key } = await get<{ key: string }>("/notifications/push-key");
+   const subscription = (await registration.pushManager.getSubscription())
+diff --git a/frontend/src/main.tsx b/frontend/src/main.tsx
+index 4363c55..515237c 100644
+--- a/frontend/src/main.tsx
++++ b/frontend/src/main.tsx
+@@ -10,7 +10,7 @@ import "./index.css";
+ 
+ createRoot(document.getElementById("root")!).render(
+   <StrictMode>
+-    <BrowserRouter>
++    <BrowserRouter basename={import.meta.env.BASE_URL.replace(/\/$/, "") || undefined}>
+       <AuthProvider>
+         <App />
+       </AuthProvider>
+diff --git a/frontend/src/pages/admin/Attendance.tsx b/frontend/src/pages/admin/Attendance.tsx
+index e717abc..eac32c6 100644
+--- a/frontend/src/pages/admin/Attendance.tsx
++++ b/frontend/src/pages/admin/Attendance.tsx
+@@ -7,7 +7,7 @@ import { Avatar, Badge, Button, buttonClass, ErrorState, Field, Input, Modal, Pa
+ import { TrailDialog } from "@/components/TrailDialog";
+ import { DataTable } from "@/components/ui/DataTable";
+ import { CalendarGrid, DayDetail, MonthPicker } from "@/components/ui/widgets";
+-import { api, errorMessage, get } from "@/lib/api";
++import { api, errorMessage, get, apiBase } from "@/lib/api";
+ import { useDepartments } from "@/lib/options";
+ import type { AttendanceRecord, History, Member, Page } from "@/lib/types";
+ import { useQuery } from "@/lib/useQuery";
+@@ -193,7 +193,7 @@ export default function AttendanceAdmin() {
+     <>
+       <PageHeader title="Attendance management" subtitle="Records, absences, late arrivals and rejected attempts"
+         actions={<>
+-          <a className={buttonClass({ variant: "outline" })} href={`/api/attendance/reports?${csvParams}`}><Download className="h-4 w-4" />Export CSV</a>
++          <a className={buttonClass({ variant: "outline" })} href={`${apiBase}/attendance/reports?${csvParams}`}><Download className="h-4 w-4" />Export CSV</a>
+           <Button onClick={() => setManual(true)}><Plus className="h-4 w-4" />Add attendance</Button>
+         </>} />
+       <div className="mb-3 flex gap-1 rounded-xl panel p-1 sm:w-fit">
+diff --git a/frontend/src/pages/admin/People.tsx b/frontend/src/pages/admin/People.tsx
+index a7315a2..4366cba 100644
+--- a/frontend/src/pages/admin/People.tsx
++++ b/frontend/src/pages/admin/People.tsx
+@@ -6,7 +6,7 @@ import { toast } from "sonner";
+ import { ImportDialog, MemberForm, SecretDialog, type Kind } from "@/components/MemberDialogs";
+ import { Avatar, Badge, Button, buttonClass, ConfirmDialog, ErrorState, Input, Modal, PageHeader, Select } from "@/components/ui";
+ import { DataTable } from "@/components/ui/DataTable";
+-import { api, errorMessage, get } from "@/lib/api";
++import { api, errorMessage, get, apiBase } from "@/lib/api";
+ import { useDepartments } from "@/lib/options";
+ import type { Member, Page } from "@/lib/types";
+ import { useQuery } from "@/lib/useQuery";
+@@ -14,7 +14,7 @@ import { formatDate } from "@/lib/utils";
+ 
+ const TITLES: Record<Kind, string> = { students: "Students", faculty: "Faculty", staff: "Non-Teaching Staff" };
+ 
+-export const resetLink = (token: string) => `${window.location.origin}/reset-password#${token}`;
++export const resetLink = (token: string) => `${window.location.origin}${import.meta.env.BASE_URL.replace(/\/$/, "")}/reset-password#${token}`;
+ 
+ export default function People({ kind }: { kind: Kind }) {
+   const [q, setQ] = useState("");
+@@ -92,7 +92,7 @@ export default function People({ kind }: { kind: Kind }) {
+     <>
+       <PageHeader title={TITLES[kind]} subtitle="Search, manage and enrol members" actions={<>
+         <Button variant="outline" onClick={() => setImporting(true)}><Upload className="h-4 w-4" />Import</Button>
+-        <a className={buttonClass({ variant: "outline" })} href={`/api/${kind}/export?${exportParams}`}><Download className="h-4 w-4" />Export</a>
++        <a className={buttonClass({ variant: "outline" })} href={`${apiBase}/${kind}/export?${exportParams}`}><Download className="h-4 w-4" />Export</a>
+         <Button onClick={() => setEditing(null)}><Plus className="h-4 w-4" />Add</Button>
+       </>} />
+       <div className="mb-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+diff --git a/frontend/src/pages/admin/Reports.tsx b/frontend/src/pages/admin/Reports.tsx
+index 34c7296..7ce1542 100644
+--- a/frontend/src/pages/admin/Reports.tsx
++++ b/frontend/src/pages/admin/Reports.tsx
+@@ -3,7 +3,7 @@ import { Download, FileBarChart, Printer } from "lucide-react";
+ import { useMemo, useState } from "react";
+ import { Button, buttonClass, Card, EmptyState, ErrorState, Field, Input, PageHeader, Select } from "@/components/ui";
+ import { DataTable } from "@/components/ui/DataTable";
+-import { get } from "@/lib/api";
++import { get, apiBase } from "@/lib/api";
+ import { useDepartments } from "@/lib/options";
+ import { useQuery } from "@/lib/useQuery";
+ import { formatDuration, formatDate, formatTime, titleCase, todayIST } from "@/lib/utils";
+@@ -42,7 +42,7 @@ export default function Reports() {
+     <>
+       <PageHeader title="Reports" subtitle={applied ? `${TYPES[applied.type as keyof typeof TYPES]}, ${formatDate(applied.from)} to ${formatDate(applied.to)}` : "Daily, weekly, monthly or any range"}
+         actions={report.data && params && <>
+-          <a className={buttonClass({ variant: "outline" })} href={`/api/attendance/reports?${new URLSearchParams({ ...params, format: "csv" })}`}><Download className="h-4 w-4" />CSV</a>
++          <a className={buttonClass({ variant: "outline" })} href={`${apiBase}/attendance/reports?${new URLSearchParams({ ...params, format: "csv" })}`}><Download className="h-4 w-4" />CSV</a>
+           <Button variant="outline" onClick={() => window.print()}><Printer className="h-4 w-4" />Print</Button>
+         </>} />
+       <Card className="no-print mb-4">
+diff --git a/frontend/src/pages/portal/History.tsx b/frontend/src/pages/portal/History.tsx
+index 40e8b9c..b6606ce 100644
+--- a/frontend/src/pages/portal/History.tsx
++++ b/frontend/src/pages/portal/History.tsx
+@@ -4,7 +4,7 @@ import { useMemo, useState } from "react";
+ import { Badge, Button, buttonClass, ErrorState, PageHeader, StatusBadge } from "@/components/ui";
+ import { DataTable } from "@/components/ui/DataTable";
+ import { MonthPicker } from "@/components/ui/widgets";
+-import { get } from "@/lib/api";
++import { get, apiBase } from "@/lib/api";
+ import { useAuth } from "@/lib/auth";
+ import type { DayEntry, History } from "@/lib/types";
+ import { useQuery } from "@/lib/useQuery";
+@@ -31,7 +31,7 @@ export default function HistoryPage() {
+       <PageHeader title="My attendance" subtitle={`${user!.name}, ${user!.code}`}
+         actions={<>
+           <MonthPicker month={month} onChange={setMonth} />
+-          <a className={buttonClass({ variant: "outline" })} href={`/api/attendance/history?month=${month}&format=csv`}><Download className="h-4 w-4" />CSV</a>
++          <a className={buttonClass({ variant: "outline" })} href={`${apiBase}/attendance/history?month=${month}&format=csv`}><Download className="h-4 w-4" />CSV</a>
+           <Button variant="outline" onClick={() => window.print()}><Printer className="h-4 w-4" />Print</Button>
+         </>} />
+       {error ? <ErrorState message={error} onRetry={reload} /> : (
+diff --git a/frontend/vite.config.ts b/frontend/vite.config.ts
+index 75586bc..8d1d844 100644
+--- a/frontend/vite.config.ts
++++ b/frontend/vite.config.ts
+@@ -4,7 +4,9 @@ import react from "@vitejs/plugin-react";
+ import { fileURLToPath } from "node:url";
+ import { defineConfig } from "vite";
+ 
++// Set VITE_BASE=/face-recognition/ when the site lives under a path (see deploy/iis).
+ export default defineConfig({
++  base: process.env.VITE_BASE ?? "/",
+   plugins: [react(), tailwindcss()],
+   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
+   build: {
+diff --git a/scripts/seed_demo.py b/scripts/seed_demo.py
+new file mode 100644
+index 0000000..b1257f6
+--- /dev/null
++++ b/scripts/seed_demo.py
+@@ -0,0 +1,215 @@
++#!/usr/bin/env python
++"""Fill the database with made-up demo people, attendance and leave requests.
++
++    python scripts/seed_demo.py                 # adds demo data
++    python scripts/seed_demo.py --password "Another-Pass-1"
++    python scripts/seed_demo.py --remove        # deletes only what this script added
++
++Everything is fictional: no face images, no real names or emails (example.edu).
++Demo members have no enrolled face, so they appear in lists and reports but
++cannot check in by camera until a face is enrolled. All demo accounts share one
++password and use the IDs DEMO-A01, DEMO-F01, DEMO-S01 ... Remove them before
++real use. Running it twice does nothing the second time.
++"""
++
++from __future__ import annotations
++
++import argparse
++import random
++import sys
++from datetime import date, datetime, time, timedelta
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
++
++from app.college.envfile import load_env_file  # noqa: E402
++
++load_env_file()
++
++from sqlalchemy import delete, select  # noqa: E402
++
++from app import config  # noqa: E402
++from app.college.attendance import get_location, get_settings  # noqa: E402
++from app.college.core import AppError, check_password_strength, now_local  # noqa: E402
++from app.college.database import database_url, make_engine, make_session_factory, run_migrations  # noqa: E402
++from app.college.models import (  # noqa: E402
++    ABSENT, ADMIN, FACULTY, LATE, PRESENT, STAFF, STUDENT, AcademicYear, Attendance, Department, Holiday,
++    LeaveRequest, LocationPing, Notification, Person, User,
++)
++from app.college.people import create_account  # noqa: E402
++
++PREFIX = "DEMO-"
++# Sample campus point (Gachibowli, Hyderabad). Change it under Location & Geofence.
++LAT, LON = 17.4455, 78.3489
++
++DEPARTMENTS = [("CSE", "Computer Science"), ("ECE", "Electronics"), ("MECH", "Mechanical"), ("ADM", "Administration")]
++FACULTY_NAMES = ["Dr. Meera Nair", "Prof. Arjun Reddy", "Dr. Kavita Sharma", "Prof. Rohan Iyer"]
++STAFF_NAMES = ["Suresh Kumar", "Lakshmi Devi", "Imran Khan"]
++STUDENT_NAMES = [
++    "Aarav Patel", "Diya Menon", "Kabir Singh", "Ananya Rao", "Vihaan Gupta", "Ishita Joshi", "Rahul Verma",
++    "Sneha Pillai", "Aditya Bose", "Nisha Kapoor", "Karthik Naidu", "Pooja Hegde", "Manav Shah", "Tanvi Desai",
++    "Harsh Vardhan", "Riya Chatterjee", "Yash Malhotra", "Sana Sheikh",
++]
++
++
++def build(db, password: str) -> None:
++    rnd = random.Random(2026)
++    today = now_local().date()
++    if db.scalar(select(Person.id).where(Person.person_code.like(f"{PREFIX}%"))):
++        print("Demo data is already there. Use --remove first to rebuild it.")
++        return
++
++    departments = {}
++    for code, name in DEPARTMENTS:
++        row = db.scalar(select(Department).where(Department.code == code)) or Department(code=code, name=name)
++        db.add(row)
++        departments[code] = row
++    year = db.scalar(select(AcademicYear).where(AcademicYear.is_current.is_(True)))
++    if year is None:
++        start = date(today.year if today.month >= 6 else today.year - 1, 6, 1)
++        year = AcademicYear(name=f"{start.year}-{str(start.year + 1)[2:]}", start_date=start,
++                            end_date=date(start.year + 1, 5, 31), is_current=True)
++        db.add(year)
++    db.flush()
++
++    location = get_location(db)
++    if location.latitude is None:
++        location.name, location.address = "Sample Institute of Technology", "Gachibowli, Hyderabad"
++        location.latitude, location.longitude, location.radius_m = LAT, LON, 200.0
++    get_settings(db)
++
++    for offset, name in ((9, "Founders' Day"), (17, "Staff development day")):
++        day = today - timedelta(days=offset)
++        if day.weekday() != 6 and db.get(Holiday, day) is None:
++            db.add(Holiday(day=day, name=name))
++
++    members: list[User] = []
++    admin = create_account(db, None, ADMIN, {"code": f"{PREFIX}A01", "name": "Demo Administrator",
++                                             "email": "demo.admin@example.edu"}, password)
++    people = [(FACULTY, f"{PREFIX}F{i:02d}", n, "Assistant Professor" if i % 2 else "Professor",
++               list(departments)[(i - 1) % 3]) for i, n in enumerate(FACULTY_NAMES, 1)]
++    people += [(STAFF, f"{PREFIX}T{i:02d}", n, ["Office Assistant", "Lab Technician", "Librarian"][i - 1], "ADM")
++               for i, n in enumerate(STAFF_NAMES, 1)]
++    people += [(STUDENT, f"{PREFIX}S{i:02d}", n, "", list(departments)[(i - 1) % 3])
++               for i, n in enumerate(STUDENT_NAMES, 1)]
++    for index, (role, code, name, designation, dept) in enumerate(people, 1):
++        data = {"code": code, "name": name, "email": f"{code.lower()}@example.edu", "phone": f"90000{index:05d}",
++                "department_id": departments[dept].id, "joining_date": date(today.year - 1, 6, 15)}
++        if role == STUDENT:
++            data.update(roll_number=f"R{today.year % 100}{index:03d}", course="B.Tech", year=(index % 4) + 1,
++                        section="AB"[index % 2], academic_year_id=year.id)
++        else:
++            data["designation"] = designation
++        user = create_account(db, admin, role, data, password)
++        user.must_change_password = False
++        user.consent_at = now_local()
++        user.created_at = now_local() - timedelta(days=40)  # absences are counted from this day
++        members.append(user)
++    admin.must_change_password = False
++    db.flush()
++
++    # Thirty days of attendance. Each member has their own habits.
++    settings = get_settings(db)
++    off = {int(d) for d in settings.weekly_off.split(",") if d.strip()}
++    holidays = {h.day for h in db.scalars(select(Holiday))}
++    leave_days: dict[int, set[date]] = {}
++    sick = [m for m in members if m.role == STUDENT][:4]
++    for k, member in enumerate(sick):
++        start = today - timedelta(days=5 + k * 3)
++        leave_days[member.id] = {start, start + timedelta(days=1)}
++        db.add(LeaveRequest(user_id=member.id, leave_type="SICK", start_date=start, end_date=start + timedelta(days=1),
++                            reason="Fever, doctor's advice to rest", status="APPROVED",
++                            created_at=datetime.combine(start, time(8, 5)) - timedelta(days=1),
++                            decided_at=datetime.combine(start, time(9, 0)) - timedelta(days=1),
++                            decided_by=admin.id, decision_note="Get well soon"))
++    for member, kind, days_ahead, status in ((members[0], "CASUAL", 3, "PENDING"), (members[5], "ON_DUTY", 2, "PENDING"),
++                                             (members[8], "CASUAL", 4, "PENDING"), (members[10], "OTHER", 1, "REJECTED")):
++        start = today + timedelta(days=days_ahead)
++        db.add(LeaveRequest(user_id=member.id, leave_type=kind, start_date=start, end_date=start,
++                            reason="Family function" if kind != "ON_DUTY" else "Inter-college workshop",
++                            status=status, created_at=now_local() - timedelta(hours=rnd.randint(2, 30)),
++                            decided_at=now_local() - timedelta(hours=1) if status == "REJECTED" else None,
++                            decided_by=admin.id if status == "REJECTED" else None,
++                            decision_note="Exams that week" if status == "REJECTED" else ""))
++
++    for member in members:
++        punctual = rnd.uniform(0.7, 0.97)
++        for back in range(30, -1, -1):
++            day = today - timedelta(days=back)
++            if day.weekday() in off or day in holidays or day in leave_days.get(member.id, ()):
++                continue
++            if day == today and now_local().time() < time(9, 30):
++                continue
++            if rnd.random() > 0.93:  # absent: no record, shown as absent
++                continue
++            late = rnd.random() > punctual
++            check_in = datetime.combine(day, time(9, rnd.randint(20, 55)) if late else time(8, rnd.randint(30, 59)))
++            out = day != today
++            outside = rnd.random() < 0.05
++            record = Attendance(
++                user_id=member.id, attendance_date=day, check_in_at=check_in,
++                check_out_at=datetime.combine(day, time(rnd.randint(16, 17), rnd.randint(0, 59))) if out else None,
++                latitude=LAT + (0.02 if outside else rnd.uniform(-0.0007, 0.0007)),
++                longitude=LON + (0.02 if outside else rnd.uniform(-0.0007, 0.0007)),
++                gps_accuracy_m=round(rnd.uniform(6, 30), 1), distance_m=round(rnd.uniform(15, 150) if not outside else 2400, 1),
++                similarity=round(rnd.uniform(0.62, 0.9), 3), face_verified=True, location_verified=not outside,
++                outside_campus=outside, status=LATE if late else PRESENT, method="FACE", created_at=check_in,
++            )
++            db.add(record)
++            db.flush()
++            if member.role != STUDENT and out:
++                for step in range(5):
++                    at = check_in + timedelta(minutes=110 * (step + 1))
++                    db.add(LocationPing(attendance_id=record.id, at=at, latitude=LAT + rnd.uniform(-0.0006, 0.0006),
++                                        longitude=LON + rnd.uniform(-0.0006, 0.0006), accuracy_m=12.0,
++                                        distance_m=round(rnd.uniform(20, 140), 1), inside=True))
++    for member in members[:3]:
++        db.add(Notification(user_id=admin.id, at=now_local() - timedelta(minutes=rnd.randint(5, 90)),
++                            title="Leave request", body=f"{member.person.name} applied for leave.", url="/admin/leaves"))
++    db.commit()
++    print(f"Added {len(members)} members and 31 days of attendance.")
++    print(f"Sign in with DEMO-A01 (admin), DEMO-F01 (faculty), DEMO-T01 (staff) or DEMO-S01 (student).")
++
++
++def remove(db) -> None:
++    ids = list(db.scalars(select(User.id).join(Person).where(Person.person_code.like(f"{PREFIX}%"))))
++    if not ids:
++        print("No demo data found.")
++        return
++    attendance = select(Attendance.id).where(Attendance.user_id.in_(ids))
++    db.execute(delete(LocationPing).where(LocationPing.attendance_id.in_(attendance)))
++    db.execute(delete(Attendance).where(Attendance.user_id.in_(ids)))
++    db.execute(delete(LeaveRequest).where(LeaveRequest.user_id.in_(ids)))
++    db.execute(delete(Notification).where(Notification.user_id.in_(ids)))
++    for user in db.scalars(select(User).where(User.id.in_(ids))):
++        person = user.person
++        db.delete(user)
++        db.flush()
++        db.delete(person)
++    db.commit()
++    print(f"Removed {len(ids)} demo accounts and their records.")
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--password", default="Demo@12345", help="shared password for every demo account")
++    parser.add_argument("--remove", action="store_true", help="delete the demo accounts and their records")
++    args = parser.parse_args()
++    config.ensure_directories()
++    run_migrations()
++    with make_session_factory(make_engine(database_url()))() as db:
++        try:
++            if args.remove:
++                remove(db)
++            else:
++                check_password_strength(args.password)
++                build(db, args.password)
++        except AppError as exc:
++            db.rollback()
++            print(f"ERROR: {exc.message}")
++            return 1
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/tests/test_college_api.py b/tests/test_college_api.py
+index 879044d..3f8286f 100644
+--- a/tests/test_college_api.py
++++ b/tests/test_college_api.py
+@@ -686,3 +686,21 @@ def test_push_subscription_only_accepts_browser_services(api_, monkeypatch):
+     assert api_.mark(auth, 1).status_code == 201
+     api_.client.app.state.notifier.pool.shutdown(wait=True)
+     assert sent == [body["endpoint"]]
++
++
++def test_app_works_behind_a_path_prefix():
++    """The IIS rule forwards /face-recognition/... unchanged; the app must still answer."""
++    import api.main
++
++    sent: list[str] = []
++
++    async def inner(scope, receive, send):
++        sent.append(scope["path"])
++
++    wrapped = api.main.StripPathPrefix(inner, "/face-recognition")
++    import asyncio
++
++    for path, expected in (("/face-recognition/api/health", "/api/health"), ("/face-recognition", "/"),
++                           ("/face-recognition-other/x", "/face-recognition-other/x"), ("/api/health", "/api/health")):
++        asyncio.run(wrapped({"type": "http", "path": path}, None, None))
++        assert sent.pop() == expected
+diff --git a/tests/test_deploy_and_demo.py b/tests/test_deploy_and_demo.py
+new file mode 100644
+index 0000000..01bfce1
+--- /dev/null
++++ b/tests/test_deploy_and_demo.py
+@@ -0,0 +1,47 @@
++"""Path prefix (IIS publishes the app under /face-recognition) and the demo data script."""
++
++from __future__ import annotations
++
++import importlib.util
++from pathlib import Path
++
++from fastapi.testclient import TestClient
++from sqlalchemy import func, select
++
++from app.college.database import database_url, make_engine, make_session_factory
++from app.college.models import Attendance, LeaveRequest, Person, User
++
++
++def _seed_module():
++    path = Path(__file__).resolve().parent.parent / "scripts" / "seed_demo.py"
++    spec = importlib.util.spec_from_file_location("seed_demo", path)
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
++
++
++def test_app_answers_with_and_without_the_path_prefix(app_client):
++    published = TestClient(app_client.app, root_path="/face-recognition")
++    assert published.get("/face-recognition/api/health").status_code == 200
++    assert published.get("/api/health").status_code == 200
++    assert published.get("/face-recognition/api/nothing").status_code == 404
++
++
++def test_demo_data_can_be_added_once_and_removed(app_client):
++    seed = _seed_module()
++    factory = make_session_factory(make_engine(database_url()))
++    with factory() as db:
++        seed.build(db, "Demo@12345")
++        users = db.scalar(select(func.count(User.id)))
++        assert users == 26
++        assert db.scalar(select(func.count(Attendance.id))) > 300
++        assert db.scalar(select(func.count(LeaveRequest.id))) >= 8
++        seed.build(db, "Demo@12345")  # a second run changes nothing
++        assert db.scalar(select(func.count(User.id))) == users
++    login = app_client.post("/api/auth/login", json={"identifier": "DEMO-A01", "password": "Demo@12345"})
++    assert login.status_code == 200
++    with factory() as db:
++        seed.remove(db)
++        assert db.scalar(select(func.count(User.id))) == 0
++        assert db.scalar(select(func.count(Person.id))) == 0
++        assert db.scalar(select(func.count(Attendance.id))) == 0

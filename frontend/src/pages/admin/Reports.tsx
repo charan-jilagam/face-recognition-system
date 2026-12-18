@@ -3,7 +3,7 @@ import { Download, FileBarChart, Printer } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Button, buttonClass, Card, EmptyState, ErrorState, Field, Input, PageHeader, Select } from "@/components/ui";
 import { DataTable } from "@/components/ui/DataTable";
-import { get } from "@/lib/api";
+import { get, apiBase } from "@/lib/api";
 import { useDepartments } from "@/lib/options";
 import { useQuery } from "@/lib/useQuery";
 import { formatDuration, formatDate, formatTime, titleCase, todayIST } from "@/lib/utils";
@@ -42,7 +42,7 @@ export default function Reports() {
     <>
       <PageHeader title="Reports" subtitle={applied ? `${TYPES[applied.type as keyof typeof TYPES]}, ${formatDate(applied.from)} to ${formatDate(applied.to)}` : "Daily, weekly, monthly or any range"}
         actions={report.data && params && <>
-          <a className={buttonClass({ variant: "outline" })} href={`/api/attendance/reports?${new URLSearchParams({ ...params, format: "csv" })}`}><Download className="h-4 w-4" />CSV</a>
+          <a className={buttonClass({ variant: "outline" })} href={`${apiBase}/attendance/reports?${new URLSearchParams({ ...params, format: "csv" })}`}><Download className="h-4 w-4" />CSV</a>
           <Button variant="outline" onClick={() => window.print()}><Printer className="h-4 w-4" />Print</Button>
         </>} />
       <Card className="no-print mb-4">

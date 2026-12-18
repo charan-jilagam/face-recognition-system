@@ -647,6 +647,50 @@ Check-in waits for a fix within 25 m, or for 12 seconds, and keeps the best
 reading. Software cannot improve what the device reports: laptops and desktops
 without GPS can be out by kilometres. Use a phone with precise location allowed.
 
+### Windows server behind IIS (path `/face-recognition`)
+
+`deploy/iis/web.config` forwards `https://cvvrsrailway-api.sconexsoft.com/face-recognition/...`
+to the app on port 8000. On the server:
+
+1. Install the IIS *URL Rewrite* module and *Application Request Routing*, then
+   tick **Enable proxy** in ARR's Server Proxy Settings.
+2. Copy `deploy/iis/web.config` into the site's root folder.
+3. Build the frontend for that path:
+   `cd frontend && set VITE_BASE=/face-recognition/ && npm ci && npm run build`
+4. Put this in `.env` on the server, then start the app:
+
+```
+FRS_PATH_PREFIX=/face-recognition
+FRS_COOKIE_SECURE=1
+APP_URL=https://cvvrsrailway-api.sconexsoft.com/face-recognition
+```
+
+```
+uvicorn api.main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips=*
+```
+
+IIS must pass the real visitor address on (ARR does this by default), otherwise
+every visitor shares one rate limit. Alerts and the service worker work under
+the path too, because the site is built with `VITE_BASE`.
+
+Open `https://cvvrsrailway-api.sconexsoft.com/face-recognition/`. Allow port 8000
+in the Windows firewall only for the IIS machine if it is a different host.
+
+### Demo data
+
+```
+python scripts/seed_demo.py                       # 25 made-up members, 31 days of attendance, leave requests
+python scripts/seed_demo.py --password "Your-Pass-1"
+python scripts/seed_demo.py --remove              # deletes only the DEMO- accounts and their records
+```
+
+Sign in with `DEMO-A01` (admin), `DEMO-F01` (faculty), `DEMO-T01` (staff) or
+`DEMO-S01` (student); the default password is `Demo@12345`. Names and emails are
+fictional (`example.edu`) and no face images are created, so demo members show in
+lists and reports but cannot use the camera until a face is enrolled. Anyone who
+knows the default password can sign in, so change it with `--password` on a
+public server and run `--remove` before real use.
+
 ### Daily use
 
 - **Check out:** the same camera and location check as check-in. The record

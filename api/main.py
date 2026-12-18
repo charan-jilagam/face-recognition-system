@@ -19,6 +19,7 @@ from app.college.envfile import load_env_file
 load_env_file()  # before anything reads the environment
 
 import logging
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -84,13 +85,34 @@ async def lifespan(app: FastAPI):
     logger.info("Shutting down.")
 
 
+class StripPathPrefix:
+    """Lets the app sit behind a proxy that forwards /<prefix>/... unchanged."""
+
+    def __init__(self, app, prefix: str = ""):
+        self.inner = app
+        self.prefix = "/" + prefix.strip("/") if prefix.strip("/") else ""
+
+    async def __call__(self, scope, receive, send):
+        if self.prefix and scope["type"] in ("http", "websocket"):
+            path = scope["path"]
+            if path == self.prefix or path.startswith(self.prefix + "/"):
+                scope = {**scope, "path": path[len(self.prefix):] or "/"}
+                if "raw_path" in scope and scope["raw_path"]:
+                    scope["raw_path"] = scope["raw_path"][len(self.prefix.encode()):] or b"/"
+        await self.inner(scope, receive, send)
+
+
 app = FastAPI(
     title="College Face Attendance API",
     description="Local, CPU-only, embedding-based face recognition (SCRFD + ArcFace ONNX + SQLite).",
     version="1.0.0",
     lifespan=lifespan,
+    # Set when a proxy publishes the app under a path (see README, IIS). Requests
+    # with or without the prefix are both served.
+    root_path=os.environ.get("FRS_PATH_PREFIX", "").strip().rstrip("/"),
 )
 
+app.add_middleware(StripPathPrefix, prefix=os.environ.get("FRS_PATH_PREFIX", ""))
 app.add_middleware(
     CORSMiddleware,
     allow_origins=config.CORS_ORIGINS,
@@ -130,16 +152,16 @@ for college_router in (auth.router, *people.routers, face.router, attendance.rou
 if FRONTEND_DIR.exists():
     # Built React app: real files are served as-is, every other path returns
     # index.html so client-side routes survive a page reload.
-    app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIR / "assets")), name="assets")
-
     @app.get("/{path:path}", include_in_schema=False)
     def spa(path: str) -> FileResponse:
         if path == "api" or path.startswith("api/"):
             raise AppError(404, "NOT_FOUND", "Unknown API route.")
         candidate = (FRONTEND_DIR / path).resolve()
         if path and candidate.is_file() and FRONTEND_DIR.resolve() in candidate.parents:
-            return FileResponse(candidate)
+            headers = {"Cache-Control": "public, max-age=31536000, immutable"} if path.startswith("assets/") else None
+            return FileResponse(candidate, headers=headers)
         return FileResponse(FRONTEND_DIR / "index.html")
 
 elif WEB_DIR.exists():
     app.mount("/", StaticFiles(directory=str(WEB_DIR), html=True), name="web")
+

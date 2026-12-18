@@ -7,7 +7,7 @@ import { Avatar, Badge, Button, buttonClass, ErrorState, Field, Input, Modal, Pa
 import { TrailDialog } from "@/components/TrailDialog";
 import { DataTable } from "@/components/ui/DataTable";
 import { CalendarGrid, DayDetail, MonthPicker } from "@/components/ui/widgets";
-import { api, errorMessage, get } from "@/lib/api";
+import { api, errorMessage, get, apiBase } from "@/lib/api";
 import { useDepartments } from "@/lib/options";
 import type { AttendanceRecord, History, Member, Page } from "@/lib/types";
 import { useQuery } from "@/lib/useQuery";
@@ -193,7 +193,7 @@ export default function AttendanceAdmin() {
     <>
       <PageHeader title="Attendance management" subtitle="Records, absences, late arrivals and rejected attempts"
         actions={<>
-          <a className={buttonClass({ variant: "outline" })} href={`/api/attendance/reports?${csvParams}`}><Download className="h-4 w-4" />Export CSV</a>
+          <a className={buttonClass({ variant: "outline" })} href={`${apiBase}/attendance/reports?${csvParams}`}><Download className="h-4 w-4" />Export CSV</a>
           <Button onClick={() => setManual(true)}><Plus className="h-4 w-4" />Add attendance</Button>
         </>} />
       <div className="mb-3 flex gap-1 rounded-xl panel p-1 sm:w-fit">

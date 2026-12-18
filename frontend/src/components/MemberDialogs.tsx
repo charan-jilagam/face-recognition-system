@@ -5,7 +5,7 @@ import { useForm } from "react-hook-form";
 import { toast } from "sonner";
 import { z } from "zod";
 import { Button, buttonClass, Field, Input, Modal, Select } from "@/components/ui";
-import { api, errorMessage, get } from "@/lib/api";
+import { api, errorMessage, get, apiBase } from "@/lib/api";
 import { useDepartments } from "@/lib/options";
 import type { Member } from "@/lib/types";
 import { useQuery } from "@/lib/useQuery";
@@ -143,7 +143,7 @@ export function ImportDialog({ kind, onDone, onClose }: { kind: Kind; onDone: ()
     <Modal open onClose={onClose} title="Import from CSV" description="Use the template. department_code must match an existing department.">
       {!result ? (
         <div className="space-y-3">
-          <a className={buttonClass({ variant: "outline" })} href={`/api/${kind}/import-template`}><Download className="h-4 w-4" />Download template</a>
+          <a className={buttonClass({ variant: "outline" })} href={`${apiBase}/${kind}/import-template`}><Download className="h-4 w-4" />Download template</a>
           <label className="flex cursor-pointer flex-col items-center gap-2 rounded-2xl border-2 border-dashed border-slate-200 p-8 text-sm font-semibold text-slate-600 hover:border-brand-500">
             <Upload className="h-7 w-7 text-brand-600" />{busy ? "Importing…" : "Choose a CSV file (1 MB max)"}
             <input type="file" accept=".csv,text/csv" className="sr-only" disabled={busy} onChange={(e) => upload(e.target.files?.[0])} />
